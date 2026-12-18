@@ -1,0 +1,806 @@
+/* Страница расширения: список компьютеров, у каждого — свой тариф (из вкладки «Тарифы») и время. */
+(function () {
+  'use strict';
+
+  const PLANS_KEY = 'fogplay_plans';
+  const VERSION = '4.3.0';
+  const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
+  const SETTINGS_KEY = 'fogplay_settings';
+  const TARIFFS_KEY = 'fogplay_tariffs';
+  const STATE_KEY = 'fogplay_state';
+
+  let computers = [];
+  let tariffs = [];
+  let plans = {};
+  let settings = { minGapMs: 5000, maxGapMs: 7000, attempts: 2 };
+  let clockText = '—';
+  let clockSource = '';
+  let connected = false;
+  let lastSeenAt = 0;
+  let lastEventAt = 0;
+  let eventCount = 0;
+  let events = '';
+  let openName = null;
+  let tabId = null;
+  let tabs = [];
+  let running = false;
+  let failedNames = [];
+  let heartbeatAt = 0;
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel, root) => Array.prototype.slice.call((root || document).querySelectorAll(sel));
+  const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const clamp = (v, a, b) => { if (isNaN(v)) return a; return Math.max(a, Math.min(b, v)); };
+  const pad = (n) => { n = clamp(parseInt(n, 10), 0, 99); return (n < 10 ? '0' : '') + n; };
+  const cssEsc = (s) => String(s).replace(/["\\]/g, '\\$&');
+
+  /* ── выбор вкладки кабинета и отправка команд только в неё ── */
+  function refreshTabs(cb) {
+    chrome.tabs.query({ url: 'https://fogplay.mts.ru/*' }, (list) => {
+      tabs = list || [];
+      const sel = $('#tab');
+      sel.innerHTML = '';
+      tabs.forEach((t) => {
+        const o = el('option', null, '#' + t.id + ' · ' + (t.url || '').replace('https://', ''));
+        o.value = String(t.id);
+        sel.appendChild(o);
+      });
+      if (!tabs.length) { tabId = null; sel.appendChild(el('option', null, 'нет вкладок fogplay.mts.ru')); sel.disabled = true; }
+      else {
+        sel.disabled = false;
+        const pref = tabs.find((t) => /computers/i.test(t.url || '')) || tabs.find((t) => /merchant/i.test(t.url || '')) || tabs[0];
+        if (!tabId || !tabs.some((t) => t.id === tabId)) tabId = pref.id;
+        sel.value = String(tabId);
+      }
+      if (cb) cb();
+    });
+  }
+
+  function cmd(payload, cb) {
+    if (!tabId) { addLog('', 'нет выбранной вкладки кабинета — откройте «Компьютеры» и нажмите «Обновить список»', 'err'); setStatus(false); if (cb) cb(false); return; }
+    chrome.tabs.sendMessage(tabId, { t: 'cmd', ...payload }, (resp) => {
+      if (chrome.runtime.lastError) {
+        addLog('', 'вкладка ' + tabId + ' не отвечает: ' + chrome.runtime.lastError.message, 'err');
+        setStatus(false);
+        tabId = null;
+        refreshTabs();
+        if (cb) cb(false);
+        return;
+      }
+      if (cb) cb(true, resp);
+    });
+  }
+
+  /* ── приём событий ── */
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.t !== 'evt' || !msg.detail) return;
+    const d = msg.detail;
+    lastEventAt = Date.now();
+    eventCount++; events = d.t; renderCounters();
+
+    if (d.t === 'pcList') {
+      const fresh = d.computers || [];
+      const prevNames = computers.map((c) => String(c.name).toUpperCase()).join('|');
+      const old = new Map(computers.map((c) => [String(c.name).toUpperCase(), c]));
+      computers = fresh.map((c) => {
+        const prev = old.get(String(c.name).toUpperCase());
+        return { name: c.name, id: c.id || (prev && prev.id) || '', tariff: c.tariff || (prev && prev.tariff) || '', status: c.status || (prev && prev.status) || '' };
+      });
+      if (!computers.length && old.size) computers = Array.from(old.values());
+      const freshNames = new Set(computers.map((c) => String(c.name).toUpperCase()));
+      old.forEach((c, key) => { if (!freshNames.has(key)) computers.push(c); });
+      computers.sort((a, b) => String(a.name).localeCompare(String(b.name), 'ru', { numeric: true }));
+      const names = computers.map((c) => String(c.name).toUpperCase()).join('|');
+      const prev = prevNames;
+      connected = true; lastSeenAt = Date.now();
+      clockText = d.msk || clockText; clockSource = d.clockSource || clockSource;
+      noteServerClock(d.msk);
+      chrome.storage.local.set({ [STATE_KEY]: { href: d.href, onComputers: d.onComputers, msk: d.msk, clockSource: d.clockSource, computers: computers, at: Date.now() } });
+      renderStatus(); renderOrphans();
+      if (names !== prev) { renderList(); addLog('', 'список: ' + computers.length + ' компов — ' + computers.map((c) => c.name + (c.id ? '#' + c.id : '')).join(', ')); }
+      else updatePcHeaders();
+    } else if (d.t === 'log') {
+      addLog(d.at, d.text);
+    } else if (d.t === 'progress') {
+      runIndex = d.index || 0; runTotal = d.total || 0; runName = d.name || '';
+      addLog('', '(' + d.index + '/' + d.total + ') ' + d.name);
+      markDot(d.name, 'run');
+      renderProgress();
+    } else if (d.t === 'pcStatus') {
+      runDone += d.ok ? 1 : 0;
+      addLog('', d.name + ': ' + (d.ok ? 'сохранено' : 'ошибка') + (d.last ? (' — ' + d.last) : ''));
+      markDot(d.name, d.ok ? 'ok' : 'err');
+      if (!d.ok && failedNames.indexOf(d.name) < 0) failedNames.push(d.name);
+      if (d.ok) failedNames = failedNames.filter((n) => n !== d.name);
+      renderRetry(); renderProgress();
+    } else if (d.t === 'survey') {
+      runTotal = d.total || 0;
+      (d.skip || []).forEach((n) => markDot(n, 'ok'));
+      renderProgress();
+    } else if (d.t === 'tariffs') {
+      const got = (d.tariffs || []).filter((x) => x && typeof x.price === 'number');
+      const before = tariffs.map((x) => x.price).join(',');
+      tariffs = dedupeTariffs(got);
+      if (tariffs.length) { chrome.storage.local.set({ [TARIFFS_KEY]: tariffs }); renderList(); addLog('', 'тарифы получены: ' + tariffs.length + ' шт. (используются для подстановки цены в строках плана)'); }
+      else {
+        tariffs = [];
+        chrome.storage.local.set({ [TARIFFS_KEY]: [] });
+        renderList();
+        addLog('', 'тарифы не получены: ' + (d.error || 'нет данных') + (d.pageText ? (' · текст страницы: ' + d.pageText) : (d.samples && d.samples.length ? (' · на странице видно: ' + d.samples.join(' | ')) : '')), 'err');
+      }
+    } else if (d.t === 'alive') {
+      heartbeatAt = Date.now();
+      connected = true; lastSeenAt = Date.now();
+      running = true;
+      runIndex = d.index || runIndex; runTotal = d.total || runTotal; runName = d.name || runName; runDone = (d.done === undefined) ? runDone : d.done;
+      renderStatus('выполняется ' + (d.index || 0) + '/' + (d.total || 0) + ' · ' + (d.name || ''));
+      renderProgress();
+    } else if (d.t === 'done') {
+      running = false;
+      if (Array.isArray(d.failed)) failedNames = d.failed.slice();
+      renderRetry(); renderStatus(); renderProgress();
+      cmd({ cmd: 'collect' });
+      chrome.runtime.sendMessage({ t: 'sched' }, (r) => {
+        if (chrome.runtime.lastError || !r) return;
+        if (r.next) addLog('', 'ждем следующую смену: ' + r.next.name + ' → в ' + r.next.at + ' (через ' + r.next.inMin + ' мин)', 'ok');
+        else addLog('', 'сменять нечего: в плане нет строк с тарифом', 'ok');
+      });
+    } else if (d.t === 'clock') {
+      clockText = d.text; clockSource = d.source; noteServerClock(d.text); renderStatus();
+    } else if (d.t === 'modalTariffs') {
+      addLog('', 'что предлагает список «Тариф» в окне: ' + (d.tariffs || []).map((x) => x.label).join(', '));
+    } else if (d.t === 'hb') {
+      /* тихий сигнал жизни из вкладки кабинета: список не перечитываем, в журнал не пишем */
+      connected = true; lastSeenAt = Date.now();
+    } else if (d.t === 'bridge') {
+      addLog('', 'мост во вкладке кабинета активен: ' + (d.href || ''));
+      connected = true; lastSeenAt = Date.now(); renderStatus();
+    } else {
+      addLog('', 'событие: ' + d.t);
+    }
+  });
+
+  function setStatus(on) { connected = on; if (!on) lastSeenAt = 0; renderStatus(); }
+
+  function renderStatus(extra) {
+    const s = $('#status');
+    const alive = connected && (Date.now() - lastSeenAt < ALIVE_MS);
+    let txt = alive ? 'кабинет подключён (' + computers.length + ' компов на странице)' : 'кабинет не подключён — откройте вкладку «Компьютеры»';
+    if (!alive && computers.length) {
+      const mins = Math.max(0, Math.round((Date.now() - lastSeenAt) / 60000));
+      txt += ' · показан сохранённый список: ' + computers.length + ' компов, получено ' + (mins < 1 ? 'меньше минуты назад' : mins + ' мин назад') + ' · обновить кнопкой «Обновить список»';
+    }
+    if (extra) txt += ' · ' + extra;
+    if (running && heartbeatAt && Date.now() - heartbeatAt > 9000) txt += ' · связь с вкладкой потеряна во время выполнения';
+    s.textContent = txt;
+    s.className = 'status' + (alive ? ' on' : '');
+    $('#clock').innerHTML = 'Москва: <b>' + esc(clockText) + '</b> · ' + esc(clockSource || '—');
+    renderState();
+  }
+
+  function dedupeTariffs(list) {
+    const m = new Map();
+    list.forEach((t) => { if (!t || typeof t.price !== 'number') return; const k = String(t.name == null ? t.price : t.name) + '|' + t.price; if (!m.has(k)) m.set(k, t); });
+    return Array.from(m.values()).sort((a, b) => (a.price - b.price) || String(a.name).localeCompare(String(b.name), 'ru'));
+  }
+
+  /* ── сводка и полоса выполнения ── */
+  function planTotals() {
+    let rows = 0, pcs = 0;
+    Object.keys(plans).forEach((n) => { const k = (plans[n] || []).length; if (k) { pcs++; rows += k; } });
+    return { rows: rows, pcs: pcs };
+  }
+
+  function renderPills() {
+    const t = planTotals();
+    const set = (id, v) => { const e = $(id); if (e) e.textContent = v; };
+    set('#pillcomps', computers.length);
+    set('#pilltariffs', tariffs.length);
+    set('#pillplan', t.rows ? (t.rows + ' строк на ' + t.pcs) : '0');
+  }
+
+  let runTotal = 0, runDone = 0, runIndex = 0, runName = '';
+
+  function renderProgress() {
+    const box = $('#progress');
+    if (!box) return;
+    box.classList.toggle('hidden', !running);
+    const st = $('#stop'); if (st) st.disabled = !running;
+    const txt = $('#progtext'); if (txt) txt.textContent = running ? ('выполняется: ' + (runName || '—')) : 'выполнение завершено';
+    const nums = $('#prognums'); if (nums) nums.textContent = running ? (runIndex + ' / ' + runTotal + ' · сохранено ' + runDone) : '';
+    const fill = $('#progfill');
+    if (fill) fill.style.width = runTotal ? Math.round((runIndex / runTotal) * 100) + '%' : '0%';
+    const f = $('#progfailed'); if (f) f.textContent = failedNames.length ? ('пропущены: ' + failedNames.join(', ')) : '';
+  }
+
+  /* ── панель текущего состояния ── */
+  let clockOffsetMs = 0;   /* поправка: часы кабинета сверены с сервером fogplay.mts.ru */
+
+  function mskParts(d) {
+    const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(d);
+    const get = (t) => { const x = p.find((q) => q.type === t); return x ? x.value : '00'; };
+    const day = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', weekday: 'short', day: '2-digit', month: '2-digit' }).formatToParts(d);
+    const dv = day.find((q) => q.type === 'day'); const mv = day.find((q) => q.type === 'month'); const wv = day.find((q) => q.type === 'weekday');
+    const h = Number(get('hour')) % 24, mi = Number(get('minute')), se = Number(get('second'));
+    return { h: h, mi: mi, se: se, mins: h * 60 + mi, sec: pad(h) + ':' + pad(mi) + ':' + pad(se), clock: pad(h) + ':' + pad(mi), date: (dv ? dv.value : '') + '.' + (mv ? mv.value : ''), day: wv ? wv.value : '' };
+  }
+
+  /* серверное время из событий кабинета (HH:MM или HH:MM:SS) → поправка к часам компьютера */
+  function noteServerClock(mskText) {
+    const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(mskText || '').trim());
+    if (!m) return;
+    const server = Number(m[1]) * 3600 + Number(m[2]) * 60 + (m[3] === undefined ? 0 : Number(m[3]));
+    const sys = mskParts(new Date());
+    const sysSec = sys.h * 3600 + sys.mi * 60 + sys.se;
+    let diff = server - sysSec;
+    if (diff > 43200) diff -= 86400;
+    if (diff < -43200) diff += 86400;
+    clockOffsetMs = diff * 1000;
+  }
+
+  function mskNow() {
+    const p = mskParts(new Date(Date.now() + clockOffsetMs));
+    p.mins = p.mins % 1440;
+    return p;
+  }
+
+  function hm(v) {
+    const m = /^(\d{1,2}):(\d{2})/.exec(String(v == null ? '' : v));
+    if (!m) return null;
+    const h = Number(m[1]), mi = Number(m[2]);
+    if (h > 23 || mi > 59) return null;
+    return { mins: h * 60 + mi, label: (h < 10 ? '0' : '') + h + ':' + (mi < 10 ? '0' : '') + mi };
+  }
+
+  /* строка плана, которая должна действовать сейчас */
+  function activeRow(ivs, mins) {
+    let best = null;
+    (ivs || []).forEach((iv) => {
+      const a = hm(iv.start);
+      if (!a) return;
+      let back = mins - a.mins;
+      if (back < 0) back += 1440;
+      if (!best || back < best.back) best = { iv: iv, back: back, at: a };
+    });
+    return best;
+  }
+
+  function stateSnapshot() {
+    const now = mskNow();
+    const byName = new Map(computers.map((c) => [String(c.name).toUpperCase(), c]));
+    const want = new Map();
+    const diff = [];
+    let planned = 0;
+    Object.keys(plans).forEach((name) => {
+      const rows = (plans[name] || []).filter((i) => (i.name && String(i.name) !== '') || (i.price && !isNaN(Number(i.price))));
+      if (!rows.length) return;
+      planned++;
+      const a = activeRow(rows, now.mins);
+      if (!a) return;
+      const price = Number(a.iv.price) || 0;
+      if (!want.has(price)) want.set(price, []);
+      want.get(price).push(name);
+      const c = byName.get(String(name).toUpperCase());
+      const site = c && c.tariff ? Number(String(c.tariff).replace(/[^\d]/g, '')) : null;
+      if (site !== null && site !== price) diff.push({ name: name, site: site, want: price, from: a.at.label });
+    });
+    let next = null;
+    Object.keys(plans).forEach((name) => {
+      (plans[name] || []).forEach((iv) => {
+        const a = hm(iv.start);
+        if (!a) return;
+        let d = a.mins - now.mins;
+        if (d <= 0) d += 1440;
+        if (!next || d < next.inMin) next = { name: name, at: a.label, inMin: d, price: Number(iv.price) || 0 };
+      });
+    });
+    return { now: now, want: want, diff: diff, planned: planned, next: next };
+  }
+
+  function seenAgo(sec) {
+    if (sec < 45) return 'только что';
+    const m = Math.round(sec / 60);
+    if (m < 60) return m + ' мин назад';
+    const h = Math.floor(m / 60);
+    return h + ' ч ' + (m % 60) + ' мин назад';
+  }
+
+  function renderState() {
+    const s = stateSnapshot();
+    const alive = connected && (Date.now() - lastSeenAt < ALIVE_MS);
+    const set = (id, b, v, cls) => {
+      const e = $(id); if (!e) return;
+      const wantCls = 'stat' + (cls ? ' ' + cls : '');
+      const bb = e.querySelector('b'), vv = e.querySelector('.v');
+      /* пишем в DOM только когда текст действительно изменился: страница не «мерцает» */
+      if (bb.textContent !== String(b)) bb.textContent = b;
+      const vs = String(v || '');
+      if (vv.textContent !== vs) vv.textContent = vs;
+      if (e.className !== wantCls) e.className = wantCls;
+    };
+
+    const offMin = Math.round(Math.abs(clockOffsetMs) / 60000);
+    set('#st_clock', s.now.sec, s.now.day + ', ' + s.now.date + ' · ' + (clockSource || 'часы компьютера') + (offMin >= 1 ? (' (поправка ' + (clockOffsetMs > 0 ? '+' : '−') + offMin + ' мин к часам ПК)') : ''), 'good');
+
+    const seen = Math.max(0, Math.round((Date.now() - (lastSeenAt || 0)) / 1000));
+    set('#st_link', alive ? 'есть' : 'нет',
+      alive ? ('вкладка ' + (tabId || '—') + ', список обновлён ' + seenAgo(seen)) : 'откройте вкладку «Компьютеры» в кабинете',
+      alive ? 'good' : 'bad');
+
+    set('#st_sched', s.next ? s.next.at : '—',
+      s.next ? ('следом: ' + s.next.name + ' → ' + (s.next.price || '?') + ' (через ' + s.next.inMin + ' мин)') : 'в плане нет строк с тарифом',
+      s.next ? 'good' : 'warn');
+
+    set('#st_now', s.planned ? (s.planned + ' компов') : 'план пуст',
+      s.planned ? ('должен стоять тариф ' + Array.from(s.want.entries()).map((p) => p[0] + ' у ' + p[1].length).join(', ')) : 'нет строк с тарифом',
+      s.planned ? 'good' : 'warn');
+
+    set('#st_match', s.diff.length ? ('расхождений ' + s.diff.length) : (computers.length ? 'совпадает всё' : 'нет данных'),
+      s.diff.length ? s.diff.map((d) => d.name + ' (' + d.site + ' → ' + d.want + ')').join(', ') : (computers.length ? 'по списку кабинета' : 'нажмите «Обновить список»'),
+      s.diff.length ? 'bad' : (computers.length ? 'good' : 'warn'));
+
+    set('#st_run', running ? (runIndex + ' / ' + runTotal) : 'не выполняется',
+      running ? ('сейчас ' + (runName || '—') + ' · сохранено ' + runDone) : (failedNames.length ? ('пропущены: ' + failedNames.join(', ')) : 'СТАРТ — прогнать план по расписанию'),
+      running ? 'good' : (failedNames.length ? 'warn' : ''));
+
+    const more = $('#statemore');
+    if (more) {
+      more.innerHTML = '';
+      s.diff.slice(0, 20).forEach((d) => {
+        const chip = el('span', 'chip bad', d.name + ': на сайте ' + d.site + ', по плану ' + d.want + ' (с ' + d.from + ')');
+        more.appendChild(chip);
+      });
+      if (!s.diff.length && computers.length) more.appendChild(el('span', 'chip good', 'весь список кабинета соответствует плану'));
+    }
+  }
+
+  /* ── список компьютеров ── */
+  function visibleComputers() {
+    const q = (($('#search') && $('#search').value) || '').trim().toLowerCase();
+    const only = $('#onlyplans') && $('#onlyplans').checked;
+    return computers.filter((c) => {
+      if (q && String(c.name).toLowerCase().indexOf(q) < 0) return false;
+      if (only && !(plans[c.name] || []).length) return false;
+      return true;
+    });
+  }
+
+  function renderList() {
+    const box = $('#list');
+    box.innerHTML = '';
+    const shown = visibleComputers();
+    $('#empty').classList.toggle('hidden', computers.length > 0);
+    shown.forEach((c) => box.appendChild(pcBlock(c)));
+    const note = $('#listnote');
+    if (note) note.textContent = shown.length === computers.length ? (computers.length + ' компов') : ('показано ' + shown.length + ' из ' + computers.length);
+    renderPills();
+  }
+
+  function editingNow() { const a = document.activeElement; return !!(a && $('#list').contains(a)); }
+
+  function updatePcHeaders() {
+    computers.forEach((c) => {
+      const wrap = $('#list').querySelector('.pc[data-name="' + cssEsc(c.name) + '"]');
+      if (!wrap) { renderList(); return; }
+      const t = wrap.querySelector('.pc-tariff'); if (t) t.textContent = c.tariff ? String(c.tariff) : '—';
+      const i = wrap.querySelector('.pc-id'); if (i) i.textContent = c.id ? ('#' + c.id) : '';
+      wrap.title = [c.name, c.id ? ('#' + c.id) : '', c.tariff ? ('тариф ' + c.tariff) : 'тариф не указан', c.status || ''].filter(Boolean).join(' · ');
+      const pl = wrap.querySelector('.pc-plan');
+      if (pl) {
+        const a = activeRow(plans[c.name] || [], mskNow().mins);
+        const siteN = c.tariff ? Number(String(c.tariff).replace(/[^\d]/g, '')) : null;
+        if (!a) { pl.textContent = ''; pl.className = 'pc-plan'; }
+        else {
+          const want = Number(a.iv.price) || 0;
+          const okPlan = (siteN === want);
+          pl.textContent = 'по плану ' + want + ' (с ' + a.at.label + ')' + (okPlan ? '' : (' · на сайте ' + (siteN === null ? '?' : siteN)));
+          pl.className = 'pc-plan ' + (okPlan ? 'good' : 'bad');
+        }
+      }
+    });
+  }
+
+  function markDot(name, kind) {
+    const wrap = $('#list').querySelector('.pc[data-name="' + cssEsc(name) + '"]');
+    if (!wrap) return;
+    const dot = wrap.querySelector('.pc-dot');
+    if (dot) dot.className = 'pc-dot ' + (kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : 'run');
+  }
+
+  function pcBlock(c) {
+    const wrap = el('div', 'pc' + (openName === c.name ? ' open' : ''));
+    wrap.dataset.name = c.name;
+    if (!plans[c.name]) plans[c.name] = [];
+    const plan = plans[c.name];
+
+    const head = el('div', 'pc-head');
+    head.title = [c.name, c.id ? ('#' + c.id) : '', c.tariff ? ('тариф ' + c.tariff) : 'тариф не указан', c.status || ''].filter(Boolean).join(' · ');
+    head.appendChild(el('span', 'pc-dot' + (plan.length ? ' ok' : '')));
+    head.appendChild(el('span', 'pc-name', esc(c.name)));
+    head.appendChild(el('span', 'pc-tariff', c.tariff ? esc(c.tariff) : '—'));
+    const a = activeRow(plan, mskNow().mins);
+    const siteN = c.tariff ? Number(String(c.tariff).replace(/[^\d]/g, '')) : null;
+    if (a) {
+      const want = Number(a.iv.price) || 0;
+      const okPlan = (siteN === want);
+      head.appendChild(el('span', 'pc-plan ' + (okPlan ? 'good' : 'bad'), okPlan ? ('план ' + want) : ('надо ' + want + ' / сайт ' + (siteN === null ? '?' : siteN))));
+    }
+    head.appendChild(el('span', 'pc-id', c.id ? ('#' + esc(c.id)) : ''));
+    head.appendChild(el('span', 'pc-badge' + (plan.length ? ' has' : ''), plan.length ? (plan.length + ' стр.') : '0 стр.'));
+    head.addEventListener('click', () => { openName = (openName === c.name) ? null : c.name; renderList(); });
+    wrap.appendChild(head);
+
+    const body = el('div', 'pc-body');
+    const rows = el('div', 'rows');
+    plan.forEach((iv, i) => rows.appendChild(rowBlock(c.name, iv, i)));
+    if (!plan.length) rows.appendChild(el('div', 'hint', 'Строк нет: добавьте тариф из вкладки «Тарифы» и промежуток времени.'));
+    body.appendChild(rows);
+
+    const actions = el('div', 'pc-actions');
+    const addBtn = el('button', 'btn small', '+ строка');
+    addBtn.addEventListener('click', () => {
+      if (!tariffs.length) { addLog('', 'нет списка тарифов — сначала «Обновить тарифы»', 'err'); return; }
+      const last = plan[plan.length - 1];
+      plan.push({ price: last ? last.price : tariffs[0].price, start: last ? last.start : '16:00', end: last ? last.end : '03:00', id: c.id || '' });
+      savePlans(); renderList();
+    });
+    const runBtn = el('button', 'btn primary', 'Применить к «' + c.name + '»');
+    runBtn.addEventListener('click', () => confirmAndRun([{ name: c.name, id: c.id, intervals: plans[c.name] || [] }]));
+    const clearBtn = el('button', 'btn small', 'убрать строки');
+    clearBtn.addEventListener('click', () => { plans[c.name] = []; savePlans(); renderList(); });
+    const copyBtn = el('button', 'btn small', 'копировать набор на…');
+    copyBtn.addEventListener('click', () => openCopyPanel(wrap, c));
+    actions.appendChild(addBtn); actions.appendChild(runBtn); actions.appendChild(clearBtn); actions.appendChild(copyBtn);
+    body.appendChild(actions);
+
+    wrap.appendChild(body);
+    return wrap;
+  }
+
+  /* копирование набора строк одного компьютера на выбранные другие */
+  function openCopyPanel(wrap, source) {
+    commitAll();
+    const src = (plans[source.name] || []).map((iv) => ({ name: iv.name, price: iv.price, start: iv.start, end: iv.end }));
+    if (!src.length) { addLog('', 'у ' + source.name + ' нет строк для копирования', 'err'); return; }
+    const others = computers.filter((c) => c.name !== source.name);
+    if (!others.length) { addLog('', 'нет других компьютеров для копирования', 'err'); return; }
+
+    const old = wrap.querySelector('.copypanel');
+    if (old) { old.remove(); return; }
+
+    const panel = el('div', 'copypanel');
+    panel.appendChild(el('div', 'copytitle', 'Скопировать ' + src.length + ' стр(ок) «' + source.name + '» на компьютеры:'));
+    const list = el('div', 'copylist');
+    const boxes = [];
+    others.forEach((c) => {
+      const lab = el('label', 'copyitem');
+      const cb = el('input'); cb.type = 'checkbox'; cb.value = c.name;
+      const has = (plans[c.name] || []).length;
+      lab.appendChild(cb);
+      lab.appendChild(el('span', 'copyname', esc(c.name) + (has ? (' (уже есть ' + has + ' стр.)') : '')));
+      list.appendChild(lab); boxes.push({ cb: cb, name: c.name });
+    });
+    panel.appendChild(list);
+
+    const bar = el('div', 'copybar');
+    const allBtn = el('button', 'btn small', 'выбрать все');
+    allBtn.addEventListener('click', () => boxes.forEach((b) => { b.cb.checked = true; }));
+    const noneBtn = el('button', 'btn small', 'снять');
+    noneBtn.addEventListener('click', () => boxes.forEach((b) => { b.cb.checked = false; }));
+    const goBtn = el('button', 'btn primary', 'скопировать');
+    const cancelBtn = el('button', 'btn small', 'отмена');
+    cancelBtn.addEventListener('click', () => panel.remove());
+    goBtn.addEventListener('click', () => {
+      const targets = boxes.filter((b) => b.cb.checked).map((b) => b.name);
+      if (!targets.length) { addLog('', 'не выбран ни один компьютер для копирования', 'err'); return; }
+      targets.forEach((n) => {
+        const c = computers.find((x) => x.name === n) || { name: n, id: '' };
+        plans[n] = src.map((iv) => ({ name: iv.name, price: iv.price, start: iv.start, end: iv.end, id: c.id || '' }));
+      });
+      savePlans();
+      addLog('', 'скопировано ' + src.length + ' стр(ок) с ' + source.name + ' на ' + targets.length + ': ' + targets.join(', '));
+      renderList();
+    });
+    bar.appendChild(allBtn); bar.appendChild(noneBtn); bar.appendChild(goBtn); bar.appendChild(cancelBtn);
+    panel.appendChild(bar);
+    wrap.appendChild(panel);
+  }
+
+  function rowBlock(name, iv, index) {
+    const row = el('div', 'row');
+    const read = () => {
+      const sel = String(price.value || '');
+      const parts = sel.split('|');
+      return { name: parts[0] || '', price: parseInt(parts[1], 10) || 0, start: time1.read(), end: time2.read(), id: iv.id || '' };
+    };
+    const save = () => { plans[name][index] = read(); savePlans(); };
+    const deb = debounce(save, 250);
+
+    const price = el('select', 'price');
+    const keyOf = (t) => String(t.name == null ? t.price : t.name) + '|' + String(t.price);
+    if (!tariffs.length) {
+      const o = el('option', null, 'нет тарифов'); o.value = ''; price.appendChild(o);
+    } else {
+      tariffs.forEach((t) => {
+        const label = (t.name && String(t.name) !== String(t.price)) ? (t.name + ' — ' + t.price + ' ₽/час') : (t.price + ' ₽/час');
+        const o = el('option', null, esc(label)); o.value = keyOf(t); price.appendChild(o);
+      });
+    }
+    let wantKey = (iv.name != null && iv.name !== '') ? keyOf({ name: iv.name, price: iv.price }) : String(iv.price == null ? '' : iv.price);
+    if (iv.name == null || iv.name === '') {
+      const byPrice = tariffs.find((t) => String(t.price) === String(iv.price));
+      if (byPrice) wantKey = keyOf(byPrice);
+    }
+    price.value = wantKey;
+    if (!Array.prototype.some.call(price.options, (o) => o.value === wantKey)) {
+      if (tariffs.length) {
+        const o = el('option', null, '— tariff сохранён, но его нет в списке: ' + (iv.name || iv.price) + ' — выберите заново');
+        o.value = '';
+        price.insertBefore(o, price.firstChild);
+        price.value = '';
+        addLog(name, '⚠ сохранённый тариф ' + (iv.name || iv.price) + ' не найден среди тарифов страницы «Тарифы»: ' + tariffs.map((x) => x.label).join(', ') + ' — строка не будет выполнена, пока не выберете тариф', 'warn');
+      }
+    }
+    price.addEventListener('change', save);
+
+    const time1 = timeCell(iv.start, deb, save);
+    const time2 = timeCell(iv.end, deb, save);
+
+    const del = el('button', 'del', '×');
+    del.title = 'удалить строку';
+    del.addEventListener('click', () => { plans[name].splice(index, 1); savePlans(); renderList(); });
+
+    row.appendChild(el('span', 'lbl', 'тариф'));
+    row.appendChild(price);
+    row.appendChild(el('span', 'lbl', 'начало'));
+    row.appendChild(time1.node);
+    row.appendChild(el('span', 'arrow', '→'));
+    row.appendChild(el('span', 'lbl', 'конец'));
+    row.appendChild(time2.node);
+    row.appendChild(del);
+    return row;
+  }
+
+  function timeCell(value, onChange, onSave) {
+    const v = normHM(value) || '00:00';
+    const node = el('span', 'tc');
+    const hh = el('input', 'hh'); hh.type = 'text'; hh.inputMode = 'numeric'; hh.maxLength = 2; hh.value = v.slice(0, 2); hh.title = 'часы';
+    const mm = el('input', 'mm'); mm.type = 'text'; mm.inputMode = 'numeric'; mm.maxLength = 2; mm.value = v.slice(3, 5); mm.title = 'минуты';
+    const colon = el('span', 'colon', ':');
+    const clockBtn = el('button', 'btn small', '◷'); clockBtn.title = 'выбрать время мышкой';
+    node.appendChild(hh); node.appendChild(colon); node.appendChild(mm); node.appendChild(clockBtn);
+
+    [hh, mm].forEach((inp) => {
+      inp.addEventListener('input', () => { inp.value = inp.value.replace(/\D/g, '').slice(0, 2); onChange(); });
+      inp.addEventListener('blur', () => { inp.value = inp.value.replace(/\D/g, '').slice(0, 2); onSave(); });
+      inp.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
+      inp.addEventListener('keydown', (e) => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault(); });
+    });
+
+    const read = () => pad(clamp(parseInt(hh.value, 10), 0, 23)) + ':' + pad(clamp(parseInt(mm.value, 10), 0, 59));
+    clockBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      openPicker(clockBtn, read(), (h, m) => { hh.value = pad(h); mm.value = pad(m); onSave(); });
+    });
+    return { node: node, read: read };
+  }
+
+  function commitAll() {
+    $$('#list .pc.open').forEach((wrap) => {
+      const name = wrap.dataset.name;
+      $$('.row', wrap).forEach((row, i) => {
+        const price = row.querySelector('.price');
+        const cells = $$('.tc', row);
+        if (!price || cells.length < 2) return;
+        if (!plans[name]) plans[name] = [];
+        const mk = (cell) => pad(clamp(parseInt(cell.querySelector('.hh').value, 10), 0, 23)) + ':' + pad(clamp(parseInt(cell.querySelector('.mm').value, 10), 0, 59));
+        const sel = String(price.value || '').split('|');
+        plans[name][i] = { name: sel[0] || '', price: parseInt(sel[1], 10) || 0, start: mk(cells[0]), end: mk(cells[1]), id: (plans[name][i] && plans[name][i].id) || '' };
+      });
+    });
+    savePlans();
+  }
+
+  function debounce(fn, ms) { let t = null; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; }
+  function normHM(v) { const m = /(\d{1,2})[:.](\d{1,2})/.exec(String(v || '')); return m ? (pad(clamp(parseInt(m[1], 10), 0, 23)) + ':' + pad(clamp(parseInt(m[2], 10), 0, 59))) : null; }
+
+  /* ── сиротские планы: план есть, компьютера на странице нет ── */
+  function renderOrphans() {
+    const box = $('#orphans');
+    const known = computers.map((c) => c.name.toUpperCase());
+    const orphans = Object.keys(plans).filter((n) => (plans[n] || []).length && known.indexOf(n.toUpperCase()) < 0);
+    if (!orphans.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+    box.classList.remove('hidden');
+    box.innerHTML = '<div class="orphans-title">Планы есть, а самих компьютеров на странице нет: ' + orphans.map(esc).join(', ') + '</div>' +
+      '<div class="hint">Это компьютер с другой страницы списка или с другим именем. Удалить: <button id="orphandel" class="small">удалить эти планы</button></div>';
+    $('#orphandel').addEventListener('click', () => { orphans.forEach((n) => { plans[n] = []; }); savePlans(); renderOrphans(); });
+  }
+
+  /* ── выбор времени мышкой ── */
+  function openPicker(anchor, current, apply) {
+    const box = $('#picker');
+    if (!box.classList.contains('hidden') && box.dataset.for === current()) { closePicker(); return; }
+    box.innerHTML = '';
+    box.dataset.for = current();
+    const parts = (current() || '00:00').split(':');
+    let selH = clamp(parseInt(parts[0], 10), 0, 23);
+    let selM = clamp(parseInt(parts[1], 10), 0, 59);
+    const build = (title, values, chosen, onpick) => {
+      box.appendChild(el('h4', null, esc(title)));
+      const g = el('div', 'grid');
+      values.forEach((v) => { const b = el('button', v === chosen ? 'on' : '', pad(v)); b.addEventListener('click', () => { onpick(v); closePicker(); }); g.appendChild(b); });
+      box.appendChild(g);
+    };
+    const hours = []; for (let h = 0; h < 24; h++) hours.push(h);
+    const minutes = []; for (let m = 0; m < 60; m += 5) minutes.push(m);
+    build('часы (по Москве)', hours, selH, (v) => { selH = v; apply(selH, selM); });
+    build('минуты', minutes, selM, (v) => { selM = v; apply(selH, selM); });
+    const foot = el('div', 'foot');
+    const nowBtn = el('button', 'btn small', 'сейчас по Москве');
+    nowBtn.addEventListener('click', () => { const p = String(clockText || '').split(':'); apply(clamp(parseInt(p[0], 10), 0, 23), clamp(parseInt(p[1], 10), 0, 59)); closePicker(); });
+    const closeBtn = el('button', 'btn small', 'закрыть');
+    closeBtn.addEventListener('click', closePicker);
+    foot.appendChild(nowBtn); foot.appendChild(closeBtn); box.appendChild(foot);
+    const r = anchor.getBoundingClientRect();
+    box.style.left = Math.min(window.innerWidth - 360, Math.max(10, r.left - 150)) + 'px';
+    box.style.top = (r.bottom + 6) + 'px';
+    box.classList.remove('hidden');
+  }
+  function closePicker() { const b = $('#picker'); b.classList.add('hidden'); b.dataset.for = ''; }
+  document.addEventListener('mousedown', (e) => {
+    const b = $('#picker');
+    if (b.classList.contains('hidden') || b.contains(e.target)) return;
+    if (e.target.classList && e.target.textContent === '◷') return;
+    closePicker();
+  }, true);
+
+  /* ── журнал ── */
+  let logLines = 0;
+  function renderLogCount() { const c = $('#logcount'); if (c) c.textContent = logLines ? ('строк: ' + logLines) : ''; }
+  function renderCounters() { const c = $('#counters'); if (c) c.textContent = ' · событий от кабинета: ' + eventCount + (events ? (' (последнее: ' + events + ')') : ''); }
+
+  function addLog(at, text, cls) {
+    const box = $('#log');
+    const stamp = at || new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const line = el('div', '', '<span class="t">' + esc(stamp) + '</span> ' + esc(text));
+    if (cls) line.className = cls;
+    else if (/✓|готово|сохранено|команда:|получен/.test(text)) line.className = 'ok';
+    else if (/✗|⚠|останов|таймаут|не найден|нет ответов|ошибка|не удалось|не удалась/.test(text)) line.className = 'err';
+    else if (/пауза|шаг /.test(text)) line.className = 'warn';
+    box.appendChild(line);
+    logLines++;
+    while (box.children.length > 600) { box.removeChild(box.firstChild); logLines--; }
+    box.scrollTop = box.scrollHeight;
+    renderLogCount();
+  }
+
+  /* ── пуск с подтверждением ── */
+  function describeInterval(i) {
+    const t = (i.name && String(i.name) !== String(i.price)) ? (i.name + ' (' + i.price + ')') : String(i.price);
+    return t + ' ' + i.start + '–' + i.end;
+  }
+
+  function confirmAndRun(plan) {
+    commitAll();
+    let skipped = 0;
+    const clean = (plan || []).map((p) => {
+      const okIntervals = (p.intervals || []).filter((i) => (i.name && String(i.name) !== '') || (i.price && !isNaN(Number(i.price))));
+      skipped += (p.intervals || []).length - okIntervals.length;
+      return { name: p.name, id: p.id, intervals: okIntervals };
+    }).filter((p) => p.intervals.length);
+    if (skipped) addLog('', '⚠ пропущено строк без выбранного тарифа: ' + skipped + ' — тариф обязателен', 'warn');
+    if (!clean.length) { addLog('', 'нет ни одной строки: добавьте тариф и время у компьютера', 'err'); return; }
+    const changes = clean.reduce((s, p) => s + p.intervals.length, 0);
+    addLog('', 'старт: ' + clean.map((p) => p.name).join(', ') + ' · изменений ' + changes);
+    failedNames = [];
+    running = true; runTotal = clean.length; runIndex = 0; runDone = 0; runName = clean[0].name;
+    renderProgress();
+    sendSettings();
+    cmd({ cmd: 'run', plan: clean }, (ok) => { if (!ok) addLog('', 'команда запуска не дошла до вкладки кабинета', 'err'); });
+  }
+
+  function runAll() {
+    const plan = computers.filter((c) => (plans[c.name] || []).length).map((c) => ({ name: c.name, id: c.id, intervals: plans[c.name] }));
+    if (!plan.length) { addLog('', 'ни у одного компьютера на странице нет строк', 'err'); return; }
+    confirmAndRun(plan);
+  }
+
+  function retryFailed() {
+    const plan = failedNames.map((n) => ({ name: n, id: (computers.find((c) => c.name === n) || {}).id || '', intervals: plans[n] || [] }))
+      .filter((p) => p.intervals.length);
+    if (!plan.length) { addLog('', 'повторять нечего: пропущенных нет'); return; }
+    confirmAndRun(plan);
+  }
+
+  function renderRetry() { const b = $('#retry'); if (b) { b.disabled = !failedNames.length; b.textContent = failedNames.length ? ('Повторить пропущенных (' + failedNames.length + ')') : 'Повторить пропущенных'; } }
+
+  function sendSettings() { cmd({ cmd: 'cfg', cfg: settings }); }
+
+  /* ── хранилище ── */
+  function savePlans() { chrome.storage.local.set({ [PLANS_KEY]: plans }); renderSched(); renderState(); }
+  function saveSettings() { chrome.storage.local.set({ [SETTINGS_KEY]: settings }); }
+
+  function boot() {
+    chrome.storage.local.get([PLANS_KEY, SETTINGS_KEY, TARIFFS_KEY, STATE_KEY], (o) => {
+      plans = o[PLANS_KEY] || {};
+      settings = Object.assign(settings, o[SETTINGS_KEY] || {});
+      delete settings.autoRun; /* старый флаг больше не используется: расписание работает всегда */
+      tariffs = dedupeTariffs(o[TARIFFS_KEY] || []);
+      const st = o[STATE_KEY];
+      if (st && st.computers) { computers = st.computers; clockText = st.msk || clockText; clockSource = st.clockSource || ''; lastSeenAt = st.at || 0; connected = true; }
+      $('#gapmin').value = settings.minGapMs;
+      $('#gapmax').value = settings.maxGapMs;
+      $('#attempts').value = settings.attempts;
+      renderStatus(); renderList(); renderOrphans(); renderRetry(); renderPills(); renderProgress(); renderSched();
+      const v = $('#ver'); if (v) v.textContent = VERSION;
+      refreshTabs(() => {
+        addLog('', 'загрузка (из сохранённого): расширение ' + VERSION + ' · планов ' + Object.keys(plans).filter((n) => (plans[n] || []).length).length + ', компов ' + computers.length + ', тарифов ' + tariffs.length + ', вкладка ' + (tabId || '—'));
+        if (tabId) cmd({ cmd: 'ping' });
+      });
+    });
+  }
+
+  function buildPlan() {
+    commitAll();
+    return computers.filter((c) => (plans[c.name] || []).length)
+      .map((c) => ({ name: c.name, id: c.id, intervals: (plans[c.name] || []).filter((i) => (i.name && String(i.name) !== '') || (i.price && !isNaN(Number(i.price)))) }))
+      .filter((p) => p.intervals.length);
+  }
+
+  function surveyNow() {
+    const clean = buildPlan();
+    if (!clean.length) { addLog('', 'сбор состояния: ни у одного компьютера нет строк с тарифом', 'err'); return; }
+    addLog('', 'запрос: собрать состояние (' + clean.length + ' компов в плане, без изменений на сайте)');
+    cmd({ cmd: 'survey', plan: clean });
+  }
+
+  $('#refresh').addEventListener('click', () => { addLog('', 'запрос: обновить список'); refreshTabs(() => cmd({ cmd: 'collect' })); });
+  $('#survey').addEventListener('click', surveyNow);
+  $('#tariffs').addEventListener('click', () => { addLog('', 'запрос: сходить во вкладку «Тарифы»'); cmd({ cmd: 'tariffs' }); });
+  $('#start').addEventListener('click', runAll);
+  $('#retry').addEventListener('click', retryFailed);
+  $('#check').addEventListener('click', () => {
+    addLog('', 'проверка связи');
+    const before = lastEventAt;
+    refreshTabs(() => {
+      if (!tabId) { addLog('', 'вкладки fogplay.mts.ru не найдены', 'err'); return; }
+      cmd({ cmd: 'ping' }, (ok) => {
+        if (!ok) { addLog('', 'скрипт во вкладке не отвечает: chrome://extensions → «Подробно» → «Доступ к сайтам» → «На всех сайтах», затем Ctrl+Shift+R на вкладке кабинета', 'err'); return; }
+        addLog('', 'команда доставлена во вкладку ' + tabId);
+      });
+      setTimeout(() => { addLog(lastEventAt === before ? 'ответа от вкладки кабинета нет' : 'ответ от вкладки кабинета получен', lastEventAt === before ? '' : '', lastEventAt === before ? 'err' : 'ok'); }, 6000);
+    });
+  });
+  $('#stop').addEventListener('click', () => { addLog('', 'запрос: стоп'); cmd({ cmd: 'stop' }); });
+  $('#clearlog').addEventListener('click', () => { $('#log').innerHTML = ''; logLines = 0; renderLogCount(); });
+  $('#tab').addEventListener('change', (e) => { tabId = parseInt(e.target.value, 10) || null; addLog('', 'выбрана вкладка ' + tabId); cmd({ cmd: 'ping' }); });
+  $('#gapmin').addEventListener('change', (e) => { settings.minGapMs = clamp(parseInt(e.target.value, 10), 0, 60000); saveSettings(); sendSettings(); });
+  $('#gapmax').addEventListener('change', (e) => { settings.maxGapMs = clamp(parseInt(e.target.value, 10), 0, 120000); saveSettings(); sendSettings(); });
+  $('#attempts').addEventListener('change', (e) => { settings.attempts = clamp(parseInt(e.target.value, 10), 1, 5); saveSettings(); sendSettings(); renderPills(); });
+
+  function renderSched() {
+    const line = $('#schedline');
+    if (!line) return;
+    chrome.runtime.sendMessage({ t: 'sched' }, (r) => {
+      if (chrome.runtime.lastError || !r) { line.textContent = 'расписание: фон не ответил'; return; }
+      line.textContent = r.next
+        ? ('ближайшее переключение: ' + r.next.name + ' в ' + r.next.at + ' (через ' + r.next.inMin + ' мин)')
+        : 'переключать нечего: ни у одной строки нет тарифа';
+    });
+  }
+
+  $('#search').addEventListener('input', () => renderList());
+  $('#onlyplans').addEventListener('change', () => renderList());
+  $('#logtoggle').addEventListener('click', () => { const l = $('#log'); l.classList.toggle('hidden'); $('#logtoggle').textContent = l.classList.contains('hidden') ? 'Журнал' : 'Журнал (свернуть)'; });
+
+  /* режим ожидания: страница сама никого не опрашивает часто.
+     во время выполнения обновляемся каждые 5 с, в простое — каждые 60 с */
+  setInterval(() => {
+    if (connected && (Date.now() - lastSeenAt > ALIVE_MS)) { setStatus(false); return; }
+    renderStatus();
+  }, 60000);
+  setInterval(() => { if (running) renderStatus(); }, 5000);
+  window.addEventListener('beforeunload', commitAll);
+  boot();
+})();

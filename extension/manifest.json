@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "FogPlay — смена тарифов и времени",
+  "version": "4.3.0",
+  "description": "Страница расширения со списком компьютеров: клик по компьютеру — тариф и время. Выполнение во вкладке кабинета.",
+  "permissions": ["storage", "tabs", "alarms"],
+  "action": {
+    "default_title": "FogPlay — панель компьютеров"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://fogplay.mts.ru/*", "https://www.fogplay.mts.ru/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://fogplay.mts.ru/*", "https://www.fogplay.mts.ru/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "fogplay-tariff@local",
+      "strict_min_version": "109.0"
+    }
+  }
+}

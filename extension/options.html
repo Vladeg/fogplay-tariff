@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>FogPlay — компьютеры</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="bar-row">
+      <h1>FogPlay</h1>
+      <span id="ver" class="ver">—</span>
+
+      <div id="status" class="status">кабинет не подключён</div>
+      <div class="pills">
+        <span class="pill">компов <b id="pillcomps">0</b></span>
+        <span class="pill">тарифов <b id="pilltariffs">0</b></span>
+        <span class="pill">план <b id="pillplan">0</b></span>
+      </div>
+      <div id="clock" class="clock">Москва: —</div>
+
+      <div class="actions">
+        <button id="start" class="btn primary">СТАРТ</button>
+        <button id="stop" class="btn danger" disabled>Стоп</button>
+      </div>
+    </div>
+
+    <div class="bar-row sub">
+      <div class="group">
+        <button id="refresh" class="btn small">Обновить список</button>
+        <button id="tariffs" class="btn small">Обновить тарифы</button>
+        <button id="check" class="btn small">Проверить связь</button>
+        <button id="survey" class="btn small">Собрать состояние</button>
+        <button id="retry" class="btn small" disabled>Повторить пропущенных</button>
+      </div>
+      <label class="tabpick">вкладка кабинета <select id="tab"></select></label>
+      <span id="counters" class="counters"></span>
+    </div>
+
+    <div id="progress" class="progress hidden">
+      <div class="progress-top">
+        <span id="progtext">выполнение…</span>
+        <span id="prognums" class="dim"></span>
+      </div>
+      <div class="progress-bar"><i id="progfill"></i></div>
+      <div id="progfailed" class="progress-failed"></div>
+    </div>
+
+    <div class="mode-row">
+      <label>пауза от <input id="gapmin" type="number" min="0" step="500" value="5000"> до <input id="gapmax" type="number" min="0" step="500" value="7000"> мс</label>
+      <label>попыток на компьютер <input id="attempts" type="number" min="1" max="5" value="2"></label>
+      <span id="schedline" class="dim"></span>
+    </div>
+  </header>
+
+  <section id="state" class="state">
+    <div class="state-grid">
+      <div class="stat" id="st_clock"><span class="k">время по Москве</span><b>—</b><span class="v"></span></div>
+      <div class="stat" id="st_link"><span class="k">связь с кабинетом</span><b>—</b><span class="v"></span></div>
+      <div class="stat" id="st_sched"><span class="k">расписание</span><b>—</b><span class="v"></span></div>
+      <div class="stat" id="st_now"><span class="k">по плану сейчас</span><b>—</b><span class="v"></span></div>
+      <div class="stat" id="st_match"><span class="k">на сайте</span><b>—</b><span class="v"></span></div>
+      <div class="stat" id="st_run"><span class="k">выполнение</span><b>—</b><span class="v"></span></div>
+    </div>
+    <div id="statemore" class="statemore"></div>
+  </section>
+
+  <main>
+    <div class="toolbar">
+      <input id="search" class="search" type="search" placeholder="поиск по имени компьютера">
+      <label class="switch"><input id="onlyplans" type="checkbox"> только с планом</label>
+      <span id="listnote" class="dim"></span>
+    </div>
+
+    <div id="orphans" class="orphans hidden"></div>
+    <div id="list" class="list"></div>
+    <p id="empty" class="empty hidden">Список пуст. Откройте вкладку <b>Компьютеры</b> в кабинете <span class="mono">https://fogplay.mts.ru/merchant/computers/</span> и нажмите «Обновить список».</p>
+  </main>
+
+  <section class="logbox">
+    <div class="loghead">
+      <button id="logtoggle" class="btn small">Журнал (свернуть)</button>
+      <span id="logcount" class="dim"></span>
+      <button id="clearlog" class="btn small ghost">очистить</button>
+    </div>
+    <div id="log" class="log"></div>
+  </section>
+
+  <div id="picker" class="picker hidden"></div>
+
+  <script src="options.js"></script>
+</body>
+</html>

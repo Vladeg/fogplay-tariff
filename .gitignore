@@ -1,0 +1,6 @@
+*.log
+*.zip
+*.tmp
+.cache/
+.dsh-tmp/
+node_modules/

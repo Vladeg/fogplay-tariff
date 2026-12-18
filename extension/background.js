@@ -1,0 +1,194 @@
+/* Фоновый планировщик.
+   Строки плана задают, КОГДА у компьютера должен стоять тариф:
+   в начало интервала (HH:MM по Москве) расширение применяет тариф этой строки.
+
+   Будильник ставится ОДИН — ровно на ближайшее начало интервала.
+   Никакого опроса раз в минуту нет: если тариф меняется дважды в сутки,
+   worker проснётся дважды в сутки. План изменили — будильник переставляется. */
+
+const PLANS_KEY = 'fogplay_plans';
+const SETTINGS_KEY = 'fogplay_settings';
+const STATE_KEY = 'fogplay_state';
+const ALARM = 'fpt_due';
+const MSK = 'Europe/Moscow';
+const SITE = 'https://fogplay.mts.ru/*';
+const LOOKBACK_MIN = 24 * 60;  /* опоздавшую границу ищем за последние сутки */
+const SKIP_AHEAD_MIN = 60;     /* до следующей смены осталось <= часа — позднюю не применяем, ждём ближайшую */
+
+let lastWarn = 0;
+let lastSched = '';
+
+function pad(x) { x = Number(x); return (x < 10 ? '0' : '') + x; }
+
+function mskParts(d) {
+  const s = new Intl.DateTimeFormat('en-GB', { timeZone: MSK, hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+  const p = s.split(':').map(Number);
+  return { mins: p[0] * 60 + p[1], clock: pad(p[0]) + ':' + pad(p[1]) };
+}
+function mskNow() { return mskParts(new Date()); }
+
+/* сколько минут от текущей Москвы до HH:MM (нынешняя минута в расписание не берётся:
+   её обрабатывает просрочка при срабатывании будильника) */
+function aheadMin(hhmm, nowMins) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || ''));
+  if (!m) return null;
+  const at = (+m[1]) * 60 + (+m[2]);
+  let d = at - nowMins;
+  if (d <= 0) d += 1440;
+  return { mins: d, at: at, label: pad(m[1]) + ':' + pad(m[2]) };
+}
+
+function say(text) {
+  /* страница расширения может быть закрыта: без колбэка это вылетает в
+     «Uncaught (in promise) Error: Could not establish connection» в логе ошибок Chrome */
+  try { chrome.runtime.sendMessage({ t: 'evt', detail: { t: 'log', text: text, at: mskNow().clock, key: 'bg' } }, () => { void chrome.runtime.lastError; }); } catch (e) {}
+}
+
+function load(cb) {
+  chrome.storage.local.get([PLANS_KEY, SETTINGS_KEY, STATE_KEY], (o) => cb(o[PLANS_KEY] || {}, o[SETTINGS_KEY] || {}, o[STATE_KEY] || {}));
+}
+
+function rows(plans) {
+  const out = [];
+  Object.keys(plans).forEach((name) => {
+    (plans[name] || []).forEach((iv) => {
+      if (!iv || (!iv.name && !iv.price)) return;
+      out.push({ name: name, price: iv.price, tariffName: iv.name, start: iv.start, end: iv.end });
+    });
+  });
+  return out;
+}
+
+/* ближайшее начало интервала: когда просыпаться и что применять */
+function nextDue(plans, now) {
+  const cur = mskParts(now);
+  let best = null;
+  rows(plans).forEach((r) => {
+    const a = aheadMin(r.start, cur.mins);
+    if (!a) return;
+    if (!best || a.mins < best.mins) best = { mins: a.mins, label: a.label, row: r };
+  });
+  if (!best) return null;
+  return { whenMs: now.getTime() + best.mins * 60000, at: best.label, inMin: best.mins, row: best.row };
+}
+
+function schedule(reason) {
+  chrome.alarms.clear(ALARM, () => {
+    load((plans) => {
+      const n = nextDue(plans, new Date());
+      if (!n) { say('расписание: ни одной строки с тарифом — будильник не поставлен'); lastSched = ''; return; }
+      chrome.alarms.create(ALARM, { when: n.whenMs });
+      /* строку в журнал пишем только когда расписание действительно изменилось,
+         иначе каждое сохранение настроек добавляет дубль */
+      const sig = n.at + '|' + n.row.name + '|' + (n.row.price || n.row.tariffName);
+      if (sig !== lastSched) {
+        lastSched = sig;
+        say('расписание: следующее переключение ' + n.row.name + ' → ' + (n.row.price || n.row.tariffName) + ' в ' + n.at + ' (через ' + n.inMin + ' мин)');
+      }
+    });
+  });
+}
+
+function start(atClock, due) {
+  chrome.tabs.query({ url: SITE }, (tabs) => {
+    const tab = tabs && tabs[0];
+    if (!tab || tab.id === undefined) {
+      if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не открыта — переключение ' + atClock + ' пропущено'); }
+      return;
+    }
+    const ids = new Map(((due.state && due.state.computers) || []).map((c) => [String(c.name).toUpperCase(), c.id || '']));
+    const items = [];
+    due.rows.forEach((r) => {
+      const key = String(r.name).toUpperCase();
+      let item = items.find((i) => String(i.name).toUpperCase() === key);
+      if (!item) { item = { name: r.name, id: ids.get(key) || '', intervals: [] }; items.push(item); }
+      item.intervals.push({ name: r.tariffName, price: r.price, start: r.start, end: r.end });
+    });
+    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok) {
+        if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
+        return;
+      }
+      say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', '));
+    });
+  });
+}
+
+/* что нужно применить сейчас: границы, которые либо пришлись на текущую минуту,
+   либо опоздали (не больше суток назад). Для опоздавших — правило часа:
+   если у этого же компьютера следующая смена не позже чем через 60 мин,
+   позднюю пропускаем (менять дважды за час бессмысленно) и ждём ближайшую. */
+function dueNow(plans, now) {
+  const cur = mskParts(now);
+  const byComp = new Map();
+
+  rows(plans).forEach((r) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(r.start || ''));
+    if (!m) return;
+    const at = (+m[1]) * 60 + (+m[2]);
+    const lateMin = (cur.mins - at + 1440) % 1440;   /* сколько минут назад была эта граница */
+    if (lateMin > LOOKBACK_MIN) return;
+
+    const key = String(r.name).toUpperCase();
+    const comp = byComp.get(key) || { name: r.name, late: null, next: null };
+    if (!comp.late || lateMin < comp.late.lateMin) comp.late = { row: r, lateMin: lateMin };
+
+    const a = aheadMin(r.start, cur.mins);           /* ближайшая будущая граница этого компа */
+    if (a && a.mins > 0 && (!comp.next || a.mins < comp.next.mins)) comp.next = a;
+    byComp.set(key, comp);
+  });
+
+  const apply = [];
+  const skipped = [];
+  byComp.forEach((c) => {
+    if (!c.late) return;
+    if (c.late.lateMin === 0) { apply.push(c.late.row); return; }   /* ровно сейчас — применяем всегда */
+    if (c.next && c.next.mins <= SKIP_AHEAD_MIN) {
+      skipped.push({ name: c.name, row: c.late.row, inMin: c.next.mins, at: c.next.label });
+      return;
+    }
+    apply.push(c.late.row);
+  });
+  return { apply: apply, skipped: skipped };
+}
+
+function catchUp(tag) {
+  const now = new Date();
+  load((plans, settings, state) => {
+    const d = dueNow(plans, now);
+    reportSkipped(d.skipped);
+    if (d.apply.length) { say('догон после ' + tag + ': ' + d.apply.map((r) => r.name + '→' + (r.price || r.tariffName)).join(', ')); start(mskParts(now).clock, { rows: d.apply, state: state }); }
+  });
+}
+
+function reportSkipped(skipped) {
+  if (!skipped || !skipped.length) return;
+  say('поздняя смена пропущена (до следующей меньше ' + SKIP_AHEAD_MIN + ' мин): ' +
+    skipped.map((s) => s.name + ' → ' + (s.row.price || s.row.tariffName) + ', ждём ' + s.at + ' через ' + s.inMin + ' мин').join('; '));
+}
+
+chrome.action.onClicked.addListener(() => { chrome.runtime.openOptionsPage(); });
+chrome.runtime.onInstalled.addListener(() => { catchUp('установка расширения'); schedule('установка расширения'); });
+chrome.runtime.onStartup.addListener(() => { catchUp('запуск Chrome'); schedule('запуск Chrome'); });
+chrome.alarms.onAlarm.addListener((a) => {
+  if (!a || a.name !== ALARM) return;
+  const now = new Date();
+  load((plans, settings, state) => {
+    const due = dueNow(plans, now);
+    if (due.apply.length) start(mskParts(now).clock, { rows: due.apply, state: state });
+    schedule('после срабатывания');
+  });
+});
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area !== 'local') return;
+  if (ch[PLANS_KEY] || ch[SETTINGS_KEY]) schedule('план или настройки изменены');
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.t !== 'sched') return;
+  load((plans) => {
+    const n = nextDue(plans, new Date());
+    sendResponse({ next: n ? { name: n.row.name, at: n.at, inMin: n.inMin } : null, clock: mskNow().clock });
+  });
+  return true;
+});
