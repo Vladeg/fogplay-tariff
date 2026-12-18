@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.7.2';
+  const VERSION = '4.8.0';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
@@ -492,8 +492,7 @@
           return;
         }
       } else if (t && t.action === 'run') { taskActive = true; resumeRun(t); return; }
-      publishList();
-      setInterval(() => { if (!state.running && !document.hidden) publishList(); }, 60000);
+      /* в простое список не читаем и не публикуем: только по явной команде проверки или прогона */
     });
   }
 

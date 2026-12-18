@@ -3,8 +3,8 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.7.2';
-  const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
+  const VERSION = '4.8.0';
+  const ALIVE_MS = 12 * 3600000; /* периодических опросов нет: считаем мост живым с последнего ответа, проверку делает фон перед сменой */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
   const STATE_KEY = 'fogplay_state';
@@ -1198,12 +1198,8 @@
   $('#onlyplans').addEventListener('change', () => renderList());
   $('#logtoggle').addEventListener('click', () => { const l = $('#log'); l.classList.toggle('hidden'); $('#logtoggle').textContent = l.classList.contains('hidden') ? 'Журнал' : 'Журнал (свернуть)'; });
 
-  /* режим ожидания: страница сама никого не опрашивает часто.
-     во время выполнения обновляемся каждые 5 с, в простое — каждые 60 с */
-  setInterval(() => {
-    if (connected && (Date.now() - lastSeenAt > ALIVE_MS)) { setStatus(false); return; }
-    renderStatus();
-  }, 60000);
+  /* режим ожидания: страница расширения никого не опрашивает. Обновление статусов — по событиям
+     и по кнопкам; перед сменой доступность кабинетов проверяет фоновый скрипт */
   setInterval(() => { if (running) renderStatus(); }, 5000);
   window.addEventListener('beforeunload', commitAll);
   logRestore(() => boot());

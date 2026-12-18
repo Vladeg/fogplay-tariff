@@ -2,7 +2,7 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = '4.7.2';
+  const VERSION = '4.8.0';
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 
@@ -1472,12 +1472,8 @@
       return;
     }
 
-    publishList(true);
-    watchListChanges();
-    /* тихий сигнал жизни раз в минуту: без чтения списка и без запросов к сайту */
-    setInterval(() => { if (!state.running && !taskActive && !document.hidden) post({ t: 'hb' }); }, 60000);
-    /* часы сверяем редко: один запрос на сайт раз в 15 минут (и при старте) */
-    setInterval(() => { if (!state.running && !taskActive && !document.hidden) syncClock(); }, 900000);
+    /* в простое ничего не собираем: список читаем только по явной команде (проверка или прогон).
+       Часы сверяем один раз при загрузке страницы; периодических опросов сайта нет. */
   }
   window.addEventListener('error', (e) => { try { log('✗ ошибка страницы/скрипта: ' + (e.message || e.type)); } catch (x) {} });
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });

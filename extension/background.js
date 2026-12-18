@@ -156,36 +156,70 @@ function schedule(reason) {
   });
 }
 
+/* проверка доступности обоих кабинетов — один раз, непосредственно перед сменой */
+function preflight(atClock, cb) {
+  const rep = { mtsTab: null, fhTab: null, mtsOk: false, fhOk: false };
+  let answered = 0;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    say('проверка кабинетов перед сменой ' + atClock + ': fogplay — ' + (rep.mtsOk ? 'отвечает' : (rep.mtsTab ? 'вкладка есть, не отвечает' : 'вкладка не открыта')) + ', foghub — ' + (rep.fhOk ? 'отвечает' : (rep.fhTab ? 'вкладка есть, не отвечает' : 'вкладка не открыта')));
+    cb(rep);
+  };
+  const oneDone = () => { answered++; if (answered >= 2) finish(); };
+  const timer = setTimeout(finish, 20000);
+  chrome.tabs.query({ url: SITE }, (t) => {
+    rep.mtsTab = t && t[0];
+    if (rep.mtsTab && rep.mtsTab.id !== undefined) {
+      chrome.tabs.sendMessage(rep.mtsTab.id, { t: 'cmd', cmd: 'ping', __seq: 'pre' + Date.now() }, (r) => {
+        rep.mtsOk = !chrome.runtime.lastError && !!r && !!r.ok;
+        oneDone();
+      });
+    } else oneDone();
+  });
+  chrome.tabs.query({ url: FH_SITE }, (t) => {
+    rep.fhTab = t && t[0];
+    if (rep.fhTab && rep.fhTab.id !== undefined) {
+      chrome.tabs.sendMessage(rep.fhTab.id, { t: 'cmd', cmd: 'ping', __seq: 'prefh' + Date.now() }, (r) => {
+        rep.fhOk = !chrome.runtime.lastError && !!r && !!r.ok;
+        oneDone();
+      });
+    } else oneDone();
+  });
+}
+
 function start(atClock, due) {
   chrome.storage.local.get([SETTINGS_KEY], (so) => {
   const runCfg = so[SETTINGS_KEY] || {};
-  chrome.tabs.query({ url: SITE }, (tabs) => {
-    const tab = tabs && tabs[0];
-    if (!tab || tab.id === undefined) {
-      if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не открыта — переключение ' + atClock + ' пропущено'); }
-      startFh(atClock, due, runCfg);   /* fogplay некуда отправить — foghub идёт сразу */
+  preflight(atClock, (rep) => startMts(atClock, due, runCfg, rep.mtsTab));
+  });
+}
+
+function startMts(atClock, due, runCfg, tab) {
+  if (!tab || tab.id === undefined) {
+    if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не открыта — переключение ' + atClock + ' пропущено'); }
+    startFh(atClock, due, runCfg);   /* fogplay некуда отправить — foghub идёт сразу */
+    return;
+  }
+  const ids = new Map(((due.state && due.state.computers) || []).map((c) => [String(c.name).toUpperCase(), c.id || '']));
+  const items = [];
+  due.rows.forEach((r) => {
+    const key = String(r.name).toUpperCase();
+    let item = items.find((i) => String(i.name).toUpperCase() === key);
+    if (!item) { item = { name: r.name, id: ids.get(key) || '', intervals: [] }; items.push(item); }
+    item.intervals.push({ name: r.tariffName, price: r.price, start: r.start, end: r.end });
+  });
+  chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
+    if (chrome.runtime.lastError || !res || !res.ok) {
+      if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
+      startFh(atClock, due, runCfg);
       return;
     }
-    const ids = new Map(((due.state && due.state.computers) || []).map((c) => [String(c.name).toUpperCase(), c.id || '']));
-    const items = [];
-    due.rows.forEach((r) => {
-      const key = String(r.name).toUpperCase();
-      let item = items.find((i) => String(i.name).toUpperCase() === key);
-      if (!item) { item = { name: r.name, id: ids.get(key) || '', intervals: [] }; items.push(item); }
-      item.intervals.push({ name: r.tariffName, price: r.price, start: r.start, end: r.end });
-    });
-    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
-      if (chrome.runtime.lastError || !res || !res.ok) {
-        if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
-        startFh(atClock, due, runCfg);
-        return;
-      }
-      say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', ') + ' · foghub пойдёт после завершения');
-      /* обе площадки одновременно ломают ритм и сверку: foghub стартует после отчёта fogplay */
-      pendingFh = { atClock: atClock, due: due, runCfg: runCfg };
-      chrome.alarms.create(FH_AFTER, { when: Date.now() + FH_AFTER_MS });
-    });
-  });
+    say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', ') + ' · foghub пойдёт после завершения');
+    pendingFh = { atClock: atClock, due: due, runCfg: runCfg };
+    chrome.alarms.create(FH_AFTER, { when: Date.now() + FH_AFTER_MS });
   });
 }
 
