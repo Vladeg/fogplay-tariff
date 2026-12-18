@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.7.0';
+  const VERSION = '4.7.1';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -805,10 +805,37 @@
     closePicker();
   }, true);
 
-  /* ── журнал ── */
+  /* ── журнал: хранится в хранилище расширения, перезагрузка страницы его не теряет ── */
+  const LOG_KEY = 'fogplay_log';
+  const LOG_MAX = 800;
   let logLines = 0;
+  let logStore = [];
+  let logSaveTimer = null;
   function renderLogCount() { const c = $('#logcount'); if (c) c.textContent = logLines ? ('строк: ' + logLines) : ''; }
   function renderCounters() { const c = $('#counters'); if (c) c.textContent = ' · событий от кабинета: ' + eventCount + (events ? (' (последнее: ' + events + ')') : ''); }
+
+  function logSaveSoon() {
+    if (logSaveTimer) return;
+    logSaveTimer = setTimeout(() => {
+      logSaveTimer = null;
+      try { chrome.storage.local.set({ [LOG_KEY]: logStore.slice(-LOG_MAX) }); } catch (e) {}
+    }, 700);
+  }
+
+  function logAppend(at, text, cls) {
+    logStore.push({ at: at, text: text, cls: cls || '' });
+    if (logStore.length > LOG_MAX) logStore = logStore.slice(-LOG_MAX);
+    logSaveSoon();
+  }
+
+  function logPaint(entry) {
+    const box = $('#log');
+    const line = el('div', '', '<span class="t">' + esc(entry.at || '') + '</span> ' + esc(entry.text));
+    if (entry.cls) line.className = entry.cls;
+    box.appendChild(line);
+    logLines++;
+    while (box.children.length > LOG_MAX) { box.removeChild(box.firstChild); logLines--; }
+  }
 
   function mskStamp(d) {
     try {
@@ -819,17 +846,42 @@
   }
 
   function addLog(at, text, cls) {
-    const box = $('#log');
     const stamp = at || mskStamp();
-    const line = el('div', '', '<span class="t">' + esc(stamp) + '</span> ' + esc(text));
-    if (cls) line.className = cls;
-    else if (/✓|готово|сохранено|команда:|получен/.test(text)) line.className = 'ok';
-    else if (/✗|⚠|останов|таймаут|не найден|нет ответов|ошибка|не удалось|не удалась/.test(text)) line.className = 'err';
-    else if (/пауза|шаг /.test(text)) line.className = 'warn';
-    box.appendChild(line);
-    logLines++;
-    while (box.children.length > 600) { box.removeChild(box.firstChild); logLines--; }
+    let kind = cls || '';
+    if (!kind) {
+      if (/✓|готово|сохранено|команда:|получен/.test(text)) kind = 'ok';
+      else if (/✗|⚠|останов|таймаут|не найден|нет ответов|ошибка|не удалось|не удалась/.test(text)) kind = 'err';
+      else if (/пауза|шаг /.test(text)) kind = 'warn';
+    }
+    logAppend(stamp, text, kind);
+    logPaint(logStore[logStore.length - 1]);
+    const box = $('#log');
     box.scrollTop = box.scrollHeight;
+    renderLogCount();
+  }
+
+  function logRestore(cb) {
+    chrome.storage.local.get([LOG_KEY], (o) => {
+      const saved = o[LOG_KEY];
+      if (Array.isArray(saved) && saved.length) {
+        logStore = saved.slice(-LOG_MAX);
+        const box = $('#log');
+        box.innerHTML = '';
+        logLines = 0;
+        logStore.forEach(logPaint);
+        box.scrollTop = box.scrollHeight;
+        renderLogCount();
+        addLog('', 'журнал восстановлен из хранилища (' + logLines + ' строк)');
+      }
+      if (cb) cb();
+    });
+  }
+
+  function logClear() {
+    logStore = [];
+    logLines = 0;
+    $('#log').innerHTML = '';
+    try { chrome.storage.local.set({ [LOG_KEY]: [] }); } catch (e) {}
     renderLogCount();
   }
 
@@ -1052,13 +1104,12 @@
     cmdFh({ cmd: 'stop' }, (ok) => { if (!ok) addLog('', 'foghub: команда стоп не доставлена (вкладка не выбрана или не отвечает)', 'warn'); });
     running = false; failedNames = failedNames.slice(); renderProgress(); renderStatus();
   });
-  $('#clearlog').addEventListener('click', () => { $('#log').innerHTML = ''; logLines = 0; renderLogCount(); });
+  $('#clearlog').addEventListener('click', () => { logClear(); addLog('', 'журнал очищен (и в хранилище тоже)'); });
   const copyBtn = $('#copylog');
   if (copyBtn) copyBtn.addEventListener('click', () => {
-    const text = $$('#log .line').map((l) => l.innerText.replace(/\s+/g, ' ').trim()).join('\n');
-    const all = text || $$('#log div').map((l) => l.innerText.replace(/\s+/g, ' ').trim()).join('\n');
+    const all = logStore.map((l) => (l.at || '') + ' ' + l.text).join('\n');
     if (!all) { addLog('', 'журнал пустой — копировать нечего'); return; }
-    copyText(all, () => addLog('', 'журнал скопирован в буфер обмена (' + logLines + ' строк)'));
+    copyText(all, (ok) => addLog('', ok ? ('журнал скопирован в буфер обмена (' + logStore.length + ' строк)') : 'не удалось скопировать: браузер не дал доступ к буферу обмена', ok ? 'ok' : 'err'));
   });
 
   function copyText(text, cb) {
@@ -1125,5 +1176,5 @@
   }, 60000);
   setInterval(() => { if (running) renderStatus(); }, 5000);
   window.addEventListener('beforeunload', commitAll);
-  boot();
+  logRestore(() => boot());
 })();
