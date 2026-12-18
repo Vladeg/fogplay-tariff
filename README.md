@@ -1,13 +1,9 @@
 # FogPlay — смена тарифов и времени (расширение)
 
-Папка расширения: `C:\DSH_Workspaces\Crack\fogplay-tariff\extension`
-Файлы: [manifest.json](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/manifest.json>),
-[options.html](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/options.html>),
-[options.js](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/options.js>),
-[options.css](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/options.css>),
-[content.js](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/content.js>),
-[bridge.js](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/bridge.js>),
-[background.js](<C:/DSH_Workspaces/Crack/fogplay-tariff/extension/background.js>)
+Папка расширения: `extension` (в корне репозитория).
+Файлы: [manifest.json](extension/manifest.json), [options.html](extension/options.html),
+[options.js](extension/options.js), [options.css](extension/options.css),
+[content.js](extension/content.js), [bridge.js](extension/bridge.js), [background.js](extension/background.js)
 
 ## Установка
 
