@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.4.0';
+  const VERSION = '4.4.1';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -372,9 +372,21 @@
     return fhPrice(Number(a.iv.price) || 0);
   }
 
+  function fhTail(name) { const m = /(\d{1,4})\s*$/.exec(String(name || '')); return m ? m[1] : ''; }
+
+  /* имя из плана -> строка списка foghub: точное имя, затем номер (b2z6 -> b2X6) */
+  function fhRow(name) {
+    const w = String(name).toLowerCase();
+    const exact = fhComputers.filter((c) => String(c.name).toLowerCase() === w)[0];
+    if (exact) return exact;
+    const t = fhTail(name);
+    if (!t) return null;
+    const byTail = fhComputers.filter((c) => fhTail(c.name) === t);
+    return byTail.length === 1 ? byTail[0] : null;
+  }
+
   function fhSnapshot() {
     const now = mskNow();
-    const byName = new Map(fhComputers.map((c) => [String(c.name).toUpperCase(), c]));
     const diff = [];
     const skip = [];
     let total = 0;
@@ -382,7 +394,7 @@
       if (!(plans[name] || []).length) return;
       const want = expectedFh(name, now.mins);
       if (!want) return;
-      const c = byName.get(String(name).toUpperCase());
+      const c = fhRow(name);
       if (!c) { skip.push({ name: name, reason: 'нет в списке foghub' }); return; }
       total++;
       if (c.status === 'FH не доступен' || c.status === 'Требуется обновление') { skip.push({ name: name, reason: 'статус «' + c.status + '»' }); return; }

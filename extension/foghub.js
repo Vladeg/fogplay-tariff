@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.4.0';
+  const VERSION = '4.4.1';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
@@ -102,6 +102,11 @@
 
   const state = { running: false, abort: false, plan: [], index: 0, total: 0, phase: 'open', item: null, key: '', heartbeat: null };
   let taskActive = false;
+  let navigating = false;
+  function go(url) {
+    navigating = true;
+    try { location.href = url; } catch (e) { navigating = false; }
+  }
 
   /* ── страницы и карточки ── */
   function onListPage() { return /^\/pc\/index/i.test(location.pathname); }
@@ -111,40 +116,76 @@
   }
   function onUpdatePage() { return /\/pc\/update/i.test(location.pathname) && !!editId(); }
 
-  const NAME_RE = /([A-Za-z][A-Za-z0-9]{1,11}X\d{1,4})/i;
+  const NAME_RE = /([A-Za-z0-9]{2,14}X\d{1,4})/i;
   function nameOf(text) { const m = NAME_RE.exec(String(text || '')); return m ? m[1] : norm(text); }
+  /* хвост имени — цифры в конце: b2z6 -> 6, b2X6 -> 6 (на площадках средняя буква разная) */
+  function tailOf(name) { const m = /(\d{1,4})\s*$/.exec(String(name || '')); return m ? m[1] : ''; }
 
   function pricePair(rowText) {
-    const mts = /MTS[:\s]*(\d{1,4})/i.exec(rowText);
-    const fh = /FH[:\s]*(\d{1,4})/i.exec(rowText);
+    const mts = /(?:МТС|MTS)[:\s]*?(\d{1,4})/i.exec(rowText);
+    const fh = /\bFH[:\s]*?(\d{1,4})/i.exec(rowText);
     return { mts: mts ? parseInt(mts[1], 10) : null, fh: fh ? parseInt(fh[1], 10) : null };
   }
 
-  function readRows() {
-    const out = [];
-    const seen = new Set();
-    $$('a[href*="/pc/view"], a[href*="/pc/update"]').forEach((a) => {
-      const idm = /[?&]id=(\d+)/.exec(a.getAttribute('href') || '');
-      if (!idm) return;
-      const id = idm[1];
-      let row = a.closest('tr') || a.parentElement;
-      let hops = 0;
-      while (row && hops < 5 && row.querySelectorAll('a[href*="/pc/view"], a[href*="/pc/update"]').length > 3) { row = row.parentElement; hops++; }
-      const rowText = norm(row ? (row.innerText || row.textContent) : '');
-      const name = nameOf(a.innerText || a.textContent);
-      if (!name || seen.has(name.toLowerCase())) return;
-      seen.add(name.toLowerCase());
-      const pr = pricePair(rowText);
-      const status = /FH не доступен/i.test(rowText) ? 'FH не доступен'
-        : /Требуется обновление/i.test(rowText) ? 'Требуется обновление'
-        : /Онлайн/i.test(rowText) ? 'Онлайн' : '';
-      out.push({ name: name, id: id, mts: pr.mts, fh: pr.fh, status: status, href: a.getAttribute('href') });
-    });
-    out.sort((a, b) => String(a.name).localeCompare(String(b.name), 'ru', { numeric: true }));
-    return out;
+  function rowStatus(rowText) {
+    if (/FH\s*не\s*доступен/i.test(rowText)) return 'FH не доступен';
+    if (/Требуется обновление/i.test(rowText)) return 'Требуется обновление';
+    if (/Онлайн/i.test(rowText)) return 'Онлайн';
+    return '';
   }
 
-  function publishList() {
+  /* строка списка: <tr data-key="569"> ... <a href="/pc/view?id=569">b2X1</a> ...
+     цена лежит отдельной ячейкой: <small>МТС: 35₽</small><br><small>FH: 45₽</small> */
+  function readRows() {
+    const out = [];
+    $$('tr[data-key]').forEach((tr) => {
+      const a = $$('a[href*="/pc/view"], a[href*="/pc/update"]', tr).filter((x) => /[?&]id=(\d+)/.test(x.getAttribute('href') || ''))[0];
+      if (!a) return;
+      const idm = /[?&]id=(\d+)/.exec(a.getAttribute('href'));
+      const id = idm ? idm[1] : norm(tr.getAttribute('data-key'));
+      const name = nameOf(a.innerText || a.textContent);
+      if (!name) return;
+      const cells = $$('td', tr);
+      const priceCell = cells.filter((c) => /\bFH\s*:/i.test(norm(c.innerText)))[0];
+      const statusCell = cells.filter((c) => /Онлайн|не доступен|Требуется обновление/i.test(norm(c.innerText)))[0];
+      const pr = priceCell ? pricePair(norm(priceCell.innerText)) : pricePair(norm(tr.innerText));
+      const status = statusCell ? rowStatus(norm(statusCell.innerText)) : rowStatus(norm(tr.innerText));
+      out.push({ name: name, id: id, mts: pr.mts, fh: pr.fh, status: status, tail: tailOf(name), href: a.getAttribute('href') });
+    });
+    if (!out.length) {
+      /* запасной вариант: таблица без data-key */
+      $$('a[href*="/pc/view"]').forEach((a) => {
+        const idm = /[?&]id=(\d+)/.exec(a.getAttribute('href') || '');
+        if (!idm) return;
+        const name = nameOf(a.innerText || a.textContent);
+        if (!name) return;
+        const rowText = norm((a.closest('tr') || a.parentElement || { innerText: '' }).innerText || '');
+        const pr = pricePair(rowText);
+        out.push({ name: name, id: idm[1], mts: pr.mts, fh: pr.fh, status: rowStatus(rowText), tail: tailOf(name), href: a.getAttribute('href') });
+      });
+    }
+    const seen = new Set();
+    const uniq = out.filter((r) => { const k = r.name.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+    uniq.sort((a, b) => String(a.name).localeCompare(String(b.name), 'ru', { numeric: true }));
+    return uniq;
+  }
+
+  /* имя из плана fogplay -> строка списка foghub: сначала точное имя, затем хвост (b2z6 -> b2X6) */
+  function findRow(rows, wantName) {
+    const w = String(wantName || '').toLowerCase();
+    const exact = rows.filter((r) => String(r.name).toLowerCase() === w)[0];
+    if (exact) return { row: exact, how: 'имя' };
+    const tail = tailOf(wantName);
+    if (tail) {
+      const byTail = rows.filter((r) => r.tail === tail);
+      if (byTail.length === 1) return { row: byTail[0], how: 'номер ' + tail };
+      if (byTail.length > 1) return { row: null, how: 'на foghub несколько компов с номером ' + tail + ': ' + byTail.map((r) => r.name).join(', ') };
+    }
+    return { row: null, how: 'нет строки с именем ' + wantName };
+  }
+
+  function publishList(force) {
+    if (!force && !onListPage()) return;   /* на странице настройки списка нет: не затираем сохранённый */
     post({
       t: 'fhList',
       href: location.href,
@@ -203,26 +244,35 @@
     post({ t: 'fhDone' });
   }
 
+  function validationError() {
+    const bad = $$('.help-block', document).filter((b) => norm(b.innerText)).map((b) => norm(b.innerText));
+    const err = $$('.field-pc-streaming_price .help-block').filter((b) => norm(b.innerText)).map((b) => norm(b.innerText));
+    const all = err.length ? err : bad;
+    return all.length ? all.join(' · ') : '';
+  }
+
   async function verifyPhase() {
     const it = state.item;
     if (!it) { state.index++; state.phase = 'open'; stage(); return; }
     const now = readPrice();
-    if (now === null) { log('✗ ' + it.name + ': после сохранения поле цены не найдено', 'err'); report(it.name, false, 'поле цены не найдено'); state.index++; state.phase = 'open'; stage(); return; }
-    if (now === it.price) { log('✓ ' + it.name + ': цена FH = ' + now + ' подтверждена'); report(it.name, true, 'FH ' + now); }
+    const why = validationError();
+    if (now === null) { log('✗ ' + it.name + ': после сохранения поле цены не найдено', 'err'); report(it.name, false, 'поле цены не найдено'); state.index++; state.phase = 'open'; stage(); await gap('вернуться к списку'); await flushOutbox(6000); go(location.origin + LIST_PATH); return; }
+    if (why) { log('✗ ' + it.name + ': foghub не принял цену ' + it.price + ' — ' + why, 'err'); report(it.name, false, 'сайт отверг: ' + why); }
+    else if (now === it.price) { log('✓ ' + it.name + ': цена FH = ' + now + ' подтверждена'); report(it.name, true, 'FH ' + now); }
     else { log('✗ ' + it.name + ': после сохранения на сайте ' + now + ', ожидалось ' + it.price, 'err'); report(it.name, false, 'FH ' + now + ' вместо ' + it.price); }
     state.index++; state.phase = 'open'; stage();
     await gap('вернуться к списку');
     await flushOutbox(6000);
-    location.href = location.origin + LIST_PATH;
+    go(location.origin + LIST_PATH);
   }
 
   async function applyPhase() {
     const it = state.item;
     const i = priceInput();
-    if (!i) { log('✗ ' + (it ? it.name : '?') + ': на странице настройки нет поля «Цена для игрока в FH за час»', 'err'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); location.href = location.origin + LIST_PATH; return; }
+    if (!i) { log('✗ ' + (it ? it.name : '?') + ': на странице настройки нет поля «Цена для игрока в FH за час»', 'err'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); go(location.origin + LIST_PATH); return; }
     const form = formNode();
     const btn = form ? saveButton(form) : null;
-    if (!btn) { log('✗ ' + (it ? it.name : '?') + ': кнопка «Сохранить» не найдена — ничего не меняем', 'err'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); location.href = location.origin + LIST_PATH; return; }
+    if (!btn) { log('✗ ' + (it ? it.name : '?') + ': кнопка «Сохранить» не найдена — ничего не меняем', 'err'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); go(location.origin + LIST_PATH); return; }
 
     const now = readPrice();
     if (now === it.price) {
@@ -231,7 +281,7 @@
       state.index++; state.phase = 'open'; stage();
       await gap('вернуться к списку');
       await flushOutbox(6000);
-      location.href = location.origin + LIST_PATH;
+      go(location.origin + LIST_PATH);
       return;
     }
     if (it.price < SITE_MIN || it.price > SITE_MAX) {
@@ -239,7 +289,7 @@
       report(it.name, false, 'вне коридора ' + SITE_MIN + '…' + SITE_MAX);
       state.index++; state.phase = 'open'; stage();
       await gap('к списку');
-      location.href = location.origin + LIST_PATH;
+      go(location.origin + LIST_PATH);
       return;
     }
 
@@ -248,11 +298,12 @@
     setInputValue(i, String(it.price));
     i.dispatchEvent(new Event('blur', { bubbles: true }));
     const back = readPrice();
-    if (back !== it.price) { log('✗ ' + it.name + ': поле цены не приняло значение (' + back + ')', 'err'); report(it.name, false, 'поле не приняло значение'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); location.href = location.origin + LIST_PATH; return; }
+    if (back !== it.price) { log('✗ ' + it.name + ': поле цены не приняло значение (' + back + ')', 'err'); report(it.name, false, 'поле не приняло значение'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); go(location.origin + LIST_PATH); return; }
 
     state.phase = 'verify'; stage();          /* индекс НЕ сдвигаем: проверка идёт по этому же компу */
     log('нажимаю «Сохранить» для ' + it.name);
-    try { btn.click(); } catch (e) { log('✗ ' + it.name + ': клик по «Сохранить» не удался: ' + (e && e.message || e), 'err'); }
+    navigating = true;
+    try { btn.click(); } catch (e) { navigating = false; log('✗ ' + it.name + ': клик по «Сохранить» не удался: ' + (e && e.message || e), 'err'); }
   }
 
   async function openPhase() {
@@ -263,17 +314,18 @@
       log('перехожу к списку компьютеров foghub');
       await gap('к списку');
       await flushOutbox(6000);
-      location.href = location.origin + LIST_PATH;
+      go(location.origin + LIST_PATH);
       return;
     }
     const rows = readRows();
-    const row = rows.filter((r) => String(r.name).toLowerCase() === String(it.name).toLowerCase())[0];
-    if (!row) {
-      log('⚠ ' + it.name + ': в списке foghub не найден — пропуск', 'warn');
-      report(it.name, false, 'нет в списке foghub');
+    const found = findRow(rows, it.name);
+    if (!found.row) {
+      log('⚠ ' + it.name + ': в списке foghub не найден (' + found.how + ') — пропуск', 'warn');
+      report(it.name, false, 'нет в списке foghub: ' + found.how);
       state.index++; stage();
       return openPhase();
     }
+    const row = found.row;
     if (row.status === 'FH не доступен' || row.status === 'Требуется обновление') {
       log('⚠ ' + it.name + ': пропуск — статус «' + row.status + '»', 'warn');
       report(it.name, false, 'статус «' + row.status + '»');
@@ -283,18 +335,19 @@
 
     state.item = { name: row.name, id: row.id, price: it.price };
     state.phase = 'apply'; stage();
-    log('открываю настройку ' + row.name + ' (id ' + row.id + ', сейчас FH ' + (row.fh === null ? '?' : row.fh) + ')');
+    log('открываю настройку ' + row.name + ' (id ' + row.id + ', сопоставление: ' + found.how + ', сейчас FH ' + (row.fh === null ? '?' : row.fh) + ')');
     await gap('открыть ' + row.name);
     await flushOutbox(6000);
-    location.href = location.origin + '/pc/update?id=' + encodeURIComponent(row.id);
+    go(location.origin + '/pc/update?id=' + encodeURIComponent(row.id));
   }
 
   async function proceed() {
-    if (!state.running) return;
+    if (!state.running || navigating) return;
     if (state.abort) { log('остановлено по вашей команде'); finishRun(); return; }
     if (state.phase === 'verify' && onUpdatePage()) { await verifyPhase(); return proceed(); }
     if (state.phase === 'apply' && onUpdatePage()) { await applyPhase(); return proceed(); }
     await openPhase();
+    if (navigating) return;
     return proceed();
   }
 
