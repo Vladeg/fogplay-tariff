@@ -9,6 +9,11 @@
 const PLANS_KEY = 'fogplay_plans';
 const SETTINGS_KEY = 'fogplay_settings';
 const STATE_KEY = 'fogplay_state';
+const TG_KEY = 'fogplay_tg';
+const TG_IV_KEY = 'fogplay_tg_iv';
+const TG_DATA_KEY = 'fogplay_tg_data';
+const TG_API = 'https://api.telegram.org';
+const TG_MIN_INTERVAL_MS = 10 * 60000;   /* не чаще одного сообщения на площадку в 10 мин */
 const ALARM = 'fpt_due';
 const MSK = 'Europe/Moscow';
 const SITE = 'https://fogplay.mts.ru/*';
@@ -20,6 +25,57 @@ const SKIP_AHEAD_MIN = 60;     /* до следующей смены остал�
 
 let lastWarn = 0;
 let lastSched = '';
+const lastTgAt = { mts: 0, fh: 0 };
+
+/* ── уведомления в Telegram (ключ и чат хранятся зашифрованными, в код и git не попадают) ── */
+function b64ToBuf(b64) {
+  const s = atob(b64);
+  const u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+  return u;
+}
+function bufToB64(buf) {
+  const u = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+  return btoa(s);
+}
+function tgKey(cb) {
+  chrome.storage.local.get([TG_KEY], (o) => {
+    const secret = o[TG_KEY];
+    if (!secret) { cb(null); return; }
+    crypto.subtle.importKey('raw', b64ToBuf(secret), 'AES-GCM', false, ['decrypt']).then((k) => cb(k)).catch(() => cb(null));
+  });
+}
+function loadTg(cb) {
+  chrome.storage.local.get([TG_DATA_KEY, TG_IV_KEY], (o) => {
+    if (!o[TG_DATA_KEY] || !o[TG_IV_KEY]) { cb(null); return; }
+    tgKey((key) => {
+      if (!key) { cb(null); return; }
+      crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(o[TG_IV_KEY]) }, key, b64ToBuf(o[TG_DATA_KEY]))
+        .then((plain) => {
+          let s = null;
+          try { s = JSON.parse(new TextDecoder().decode(plain)); } catch (e) { s = null; }
+          cb(s && s.token && s.chatId ? s : null);
+        })
+        .catch(() => cb(null));
+    });
+  });
+}
+function notifySite(site, text) {
+  const now = Date.now();
+  if (now - (lastTgAt[site] || 0) < TG_MIN_INTERVAL_MS) return;
+  lastTgAt[site] = now;
+  loadTg((tg) => {
+    if (!tg) { say('нет настройки Telegram — уведомление не отправлено'); return; }
+    const url = TG_API + '/bot' + tg.token + '/sendMessage';
+    fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: tg.chatId, text: text, disable_web_page_preview: true }),
+    }).then((r) => { if (!r.ok) say('Telegram: ответ ' + r.status); }).catch((e) => say('Telegram: не отправлено (' + (e && e.message || e) + ')'));
+  });
+}
 
 function pad(x) { x = Number(x); return (x < 10 ? '0' : '') + x; }
 
@@ -100,6 +156,8 @@ function schedule(reason) {
 }
 
 function start(atClock, due) {
+  chrome.storage.local.get([SETTINGS_KEY], (so) => {
+  const runCfg = so[SETTINGS_KEY] || {};
   chrome.tabs.query({ url: SITE }, (tabs) => {
     const tab = tabs && tabs[0];
     if (!tab || tab.id === undefined) {
@@ -114,7 +172,7 @@ function start(atClock, due) {
       if (!item) { item = { name: r.name, id: ids.get(key) || '', intervals: [] }; items.push(item); }
       item.intervals.push({ name: r.tariffName, price: r.price, start: r.start, end: r.end });
     });
-    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
+    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
       if (chrome.runtime.lastError || !res || !res.ok) {
         if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
         return;
@@ -122,12 +180,13 @@ function start(atClock, due) {
       say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', '));
     });
   });
-  startFh(atClock, due);
+  startFh(atClock, due, runCfg);
+  });
 }
 
 /* foghub: та же граница, но цена = тариф с поправкой сервиса.
    Только одно поле формы, только кнопка «Сохранить» — делает foghub.js */
-function startFh(atClock, due) {
+function startFh(atClock, due, runCfg) {
   chrome.tabs.query({ url: FH_SITE }, (tabs) => {
     const tab = tabs && tabs[0];
     if (!tab || tab.id === undefined) { say('foghub: вкладка cabinets не открыта — цена FH на ' + atClock + ' не обновлена'); return; }
@@ -142,7 +201,7 @@ function startFh(atClock, due) {
       else item.price = price;
     });
     if (!items.length) { say('foghub: менять нечего — ни одна строка не даёт цены'); return; }
-    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, __seq: Date.now() + '-fdbg' + Math.floor(Math.random() * 1e6) }, (res) => {
+    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg || {}, __seq: Date.now() + '-fdbg' + Math.floor(Math.random() * 1e6) }, (res) => {
       if (chrome.runtime.lastError || !res || !res.ok) { say('foghub: вкладка не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры» foghub'); return; }
       say('foghub ' + atClock + ': цена FH у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + i.price).join(', '));
     });
@@ -220,6 +279,18 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.t === 'evt' && msg.detail && (msg.detail.t === 'authLost' || msg.detail.t === 'authRestored')) {
+    const d = msg.detail;
+    const site = d.site === 'fh' ? 'foghub' : 'fogplay';
+    if (d.t === 'authLost') {
+      say('НЕТ ВХОДА в ' + site + ': переключение не выполнено' + (d.total ? (' (остановлено на компе ' + (d.index + 1) + ' из ' + d.total + ')') : ''));
+      notifySite(d.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': нет входа в кабинет — смена тарифов не выполнена. Войдите заново, догон будет автоматически в течение 10 минут.');
+    } else {
+      say(site + ': вход восстановлен — продолжаю прерванный прогон');
+      notifySite(d.site === 'fh' ? 'fh' : 'mts', '✓ ' + site + ': вход восстановлен, догон прерванной смены продолжается.');
+    }
+    return;
+  }
   if (!msg || msg.t !== 'sched') return;
   load((plans) => {
     const n = nextDue(plans, new Date());

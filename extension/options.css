@@ -96,6 +96,9 @@ h1 { margin: 0 14px 0 0; font-size: 20px; letter-spacing: .4px; text-transform: 
 .mode-row label { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
 .mode-row input { width: 74px; padding: 5px 8px; font-size: 14px; }
 .mode-row #schedline { font-size: 13px; }
+.tgrow { margin-top: 8px; }
+.tgrow input { width: 250px; }
+.tgrow #tgchat { width: 120px; }
 
 input, select {
   font: inherit; font-size: 15px;

@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.4.1';
+  const VERSION = '4.5.0';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
@@ -20,6 +20,15 @@
 
   const DEFAULTS = { minGapMs: 5000, maxGapMs: 7000, attempts: 2 };
   let cfg = Object.assign({}, DEFAULTS);
+  const CFG_KEY = 'fptfh_cfg';
+  function saveCfg() { try { sessionStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) {} }
+  function loadCfg() {
+    try {
+      const raw = sessionStorage.getItem(CFG_KEY);
+      if (raw) cfg = Object.assign({}, DEFAULTS, JSON.parse(raw) || {});
+    } catch (e) {}
+    return cfg;
+  }
 
   /* ── утилиты ── */
   const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
@@ -228,9 +237,30 @@
     return true;
   }
 
-  /* ── один компьютер: открыть карточку → записать цену → «Сохранить» ── */
+  /* ── вход в cabinets: активен или нет ── */
+  const AUTH_PAUSE_MS = 10 * 60000;   /* столько времени даём на повторный вход, дальше догон не делаем */
+
+  function authState() {
+    if (/\/site\/login|\/user\/restore|\/site\/reg/i.test(location.pathname)) return 'none';
+    const hasPassword = !!$$('input[type="password"]').length;
+    const hasCabinet = !!$$('a[href*="/pc/index"], a[href*="/pc/view"], a[href*="/pc/update"]').length || !!priceInput();
+    const hasSignIn = /Забыли пароль|Регистрация/i.test(norm(document.body ? document.body.innerText : ''));
+    if (hasPassword && !hasCabinet) return 'none';
+    if (hasSignIn && !hasCabinet) return 'none';
+    return 'ok';
+  }
+
+  /* прогон остановлен из-за отсутствия входа: задача сохраняется, чтобы продолжить после входа */
+  function pauseForAuth(reason) {
+    if (state.heartbeat) { clearInterval(state.heartbeat); state.heartbeat = null; }
+    state.running = false;
+    state.phase = 'auth';
+    saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: 'auth', item: state.item, cfg: cfg, pausedAt: Date.now() });
+    log('⨯ foghub: нет входа в cabinets (' + (reason || 'страница входа') + ') — прогон остановлен на компе ' + (state.index + 1) + ' из ' + state.total, 'err');
+    post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: state.index, total: state.total, name: (state.plan[state.index] || {}).name || '' });
+  }
   function stage() {
-    saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: state.phase, item: state.item });
+    saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: state.phase, item: state.item, cfg: cfg });
   }
 
   function report(name, ok, note) {
@@ -344,6 +374,8 @@
   async function proceed() {
     if (!state.running || navigating) return;
     if (state.abort) { log('остановлено по вашей команде'); finishRun(); return; }
+    const auth = authState();
+    if (auth === 'none') { pauseForAuth('открыта страница входа вместо cabinets'); return; }
     if (state.phase === 'verify' && onUpdatePage()) { await verifyPhase(); return proceed(); }
     if (state.phase === 'apply' && onUpdatePage()) { await applyPhase(); return proceed(); }
     await openPhase();
@@ -363,6 +395,7 @@
 
   async function resumeRun(task) {
     state.key = task.key || ('fh' + Date.now());
+    if (task.cfg) { cfg = Object.assign({}, DEFAULTS, task.cfg); saveCfg(); }
     state.running = true; state.abort = false;
     state.plan = task.plan || []; state.total = task.total || state.plan.length;
     state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
@@ -387,12 +420,13 @@
     if (msg.__seq) { if (lastSeqSeen(msg.__seq)) return; }
     const action = msg.cmd;
     if (action !== 'log' && action !== 'cfg' && action !== 'collect') log('команда: ' + action);
-    if (action === 'cfg') { cfg = Object.assign({}, DEFAULTS, msg.cfg || {}); post({ t: 'fhCfgAck', cfg: cfg }); }
-    else if (action === 'collect' || action === 'ping') { publishList(); }
+    if (action === 'cfg') { cfg = Object.assign({}, DEFAULTS, msg.cfg || {}); saveCfg(); post({ t: 'fhCfgAck', cfg: cfg }); }
+    else if (action === 'collect' || action === 'ping') { publishList(true); }
     else if (action === 'run') {
       const items = (msg.plan || []).map((p) => ({ name: p.name, price: Number(p.price) })).filter((p) => p.name && p.price > 0);
       if (!items.length) { log('FH запуск не начался: нет ни одной цены', 'err'); return; }
       if (state.running) { log('FH уже выполняется — «Стоп» для прерывания'); return; }
+      if (msg.cfg) { cfg = Object.assign({}, DEFAULTS, msg.cfg); saveCfg(); }
       syncClock().then(() => startRun(items));
     }
     else if (action === 'stop') { state.abort = true; clearTask(); log('FH остановка запрошена'); }
@@ -424,11 +458,31 @@
   function boot() {
     if (!IS_TOP) return;
     if (!/^https?:$/i.test(location.protocol)) return;
-    if (/\/site\/login|\/login/i.test(location.pathname)) { log('FH: открыта страница входа — сессия в cabinets не активна', 'err'); return; }
-    log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname);
-    syncClock().then(() => {
+    loadCfg();
+    const auth = authState();
+    if (auth === 'none') {
       const t = loadTask();
-      if (t && t.action === 'run') { taskActive = true; resumeRun(t); return; }
+      log('открыта страница входа — сессия foghub не активна' + (t ? ('; незавершённый прогон сохранён (комп ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?') + ')') : ''), 'err');
+      post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: (t && t.index) || 0, total: (t && t.total) || 0, name: (t && t.plan && t.plan[t.index] && t.plan[t.index].name) || '' });
+      return;
+    }
+    log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с');
+    syncClock().then(() => {
+      let t = loadTask();
+      if (t && t.phase === 'auth') {
+        const age = Date.now() - (t.pausedAt || t.at || 0);
+        if (age > AUTH_PAUSE_MS) {
+          clearTask();
+          log('foghub: прогон, прерванный из-за отсутствия входа ' + Math.round(age / 60000) + ' мин назад, не догоняем (окно ' + Math.round(AUTH_PAUSE_MS / 60000) + ' мин)', 'warn');
+        } else {
+          log('foghub: вход восстановлен — догоняю прерванный прогон с компa ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?'));
+          post({ t: 'authRestored', site: 'fh', at: mskFmt(new Date(), true) });
+          taskActive = true;
+          t.phase = 'open';
+          resumeRun(t);
+          return;
+        }
+      } else if (t && t.action === 'run') { taskActive = true; resumeRun(t); return; }
       publishList();
       setInterval(() => { if (!state.running && !document.hidden) publishList(); }, 60000);
     });

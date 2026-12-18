@@ -53,6 +53,15 @@
       <label>попыток на компьютер <input id="attempts" type="number" min="1" max="5" value="2"></label>
       <span id="schedline" class="dim"></span>
     </div>
+
+    <div class="mode-row tgrow">
+      <label>Telegram <input id="tgtoken" type="password" autocomplete="off" spellcheck="false" placeholder="ключ бота: 123456:AA..."></label>
+      <label>чат <input id="tgchat" type="text" autocomplete="off" spellcheck="false" placeholder="ID вашего чата с ботом"></label>
+      <button id="tgsave" class="btn small">сохранить</button>
+      <button id="tgtest" class="btn small">пробное уведомление</button>
+      <button id="tgdel" class="btn small ghost">удалить</button>
+      <span id="tgstate" class="dim"></span>
+    </div>
   </header>
 
   <section id="state" class="state">

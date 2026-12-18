@@ -2,7 +2,7 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = '4.4.1';
+  const VERSION = '4.5.0';
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 
@@ -12,6 +12,12 @@
 
   const DEFAULTS = { minGapMs: 5000, maxGapMs: 7000, attempts: 2, retryPauseMs: 12000, debug: false };
   let cfg = Object.assign({}, DEFAULTS);
+  const CFG_KEY = 'fpt_cfg';
+  function saveCfg() { try { sessionStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) {} }
+  function loadCfg() {
+    try { const raw = sessionStorage.getItem(CFG_KEY); if (raw) cfg = Object.assign({}, DEFAULTS, JSON.parse(raw) || {}); } catch (e) {}
+    return cfg;
+  }
   let lastSeq = '';
   let runKey = '';
 
@@ -885,8 +891,28 @@
     return s.keep.length > 0;
   }
 
-  function saveRunStage(index) {
-    saveTask({ action: 'run', plan: state.plan, index: index, total: state.total, skipped: state.skipped || 0, key: runKey, surveyed: !!state.surveyed });
+  function saveRunStage(index, phase) {
+    saveTask({ action: 'run', plan: state.plan, index: index, total: state.total, skipped: state.skipped || 0, key: runKey, surveyed: !!state.surveyed, phase: phase || 'run', cfg: cfg, pausedAt: phase === 'auth' ? Date.now() : (state.pausedAt || 0) });
+  }
+
+  /* ── вход в cabinets fogplay: активен или нет ── */
+  const AUTH_PAUSE_MS = 10 * 60000;
+
+  function authState() {
+    if (/login|signin|\/auth|sso/i.test(location.pathname + location.search)) return 'none';
+    const hasPassword = !!$$('input[type="password"]').length;
+    const hasCabinet = !!$$('tr.merchant-table__item, table tr').length || /Компьютеры|Тарифы|merchant/i.test(norm(document.body ? document.body.innerText : ''));
+    if (hasPassword && !hasCabinet) return 'none';
+    return 'ok';
+  }
+
+  function pauseForAuth(reason) {
+    if (state.heartbeat) { clearInterval(state.heartbeat); state.heartbeat = null; }
+    state.running = false;
+    state.pausedAt = Date.now();
+    saveRunStage(state.index, 'auth');
+    log('⨯ fogplay: нет входа в cabinets (' + (reason || 'страница входа') + ') — прогон остановлен на компе ' + (state.index + 1) + ' из ' + state.total, 'err');
+    post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: state.index, total: state.total, name: (state.plan[state.index] || {}).name || '' });
   }
 
   function finishRun() {
@@ -1009,6 +1035,7 @@
   }
 
   async function proceed() {
+    if (authState() === 'none') { pauseForAuth('открыта страница входа вместо cabinets'); return; }
     const r = await ensureSurvey();
     if (r === 'nav') return;
     if (r === 'done') { log('менять нечего: у всех компов из плана тариф уже нужный'); finishRun(); return; }
@@ -1016,6 +1043,7 @@
   }
 
   function startRun(plan) {
+    if (authState() === 'none') { log('⨯ fogplay: нет входа в cabinets — запуск не начат', 'err'); post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: 0, total: plan.length, name: '' }); return; }
     runKey = 'r' + Date.now();
     state.running = true; state.abort = false; state.failed = []; state.done = 0; state.skipped = 0;
     state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false;
@@ -1027,6 +1055,7 @@
   }
 
   async function resumeRun(task) {
+    if (task.cfg) { cfg = Object.assign({}, DEFAULTS, task.cfg); saveCfg(); }
     const ageSec = Math.round((Date.now() - (task.at || Date.now())) / 1000);
     runKey = task.key || ('r' + Date.now());
     state.running = true; state.abort = false; state.failed = []; state.done = 0;
@@ -1290,6 +1319,18 @@
 
     if (task.action === 'run') {
       if (!Array.isArray(task.plan) || !task.plan.length) { log('✗ задача запуска пуста — сбрасываю'); return false; }
+      if (task.phase === 'auth') {
+        if (authState() === 'none') {
+          state.plan = task.plan; state.total = task.total || task.plan.length; state.index = task.index || 0; state.pausedAt = task.pausedAt || Date.now();
+          pauseForAuth('вход всё ещё не выполнен');
+          return true;
+        }
+        const age = Date.now() - (task.pausedAt || task.at || 0);
+        if (age > AUTH_PAUSE_MS) { log('fogplay: прогон, прерванный из-за отсутствия входа ' + Math.round(age / 60000) + ' мин назад, не догоняем (окно ' + Math.round(AUTH_PAUSE_MS / 60000) + ' мин)', 'warn'); return false; }
+        log('fogplay: вход восстановлен — догоняю прерванный прогон с компa ' + ((task.index || 0) + 1) + ' из ' + (task.total || task.plan.length));
+        post({ t: 'authRestored', site: 'mts', at: mskFmt(new Date(), true) });
+        task.phase = 'run';
+      }
       if (!isListPage() && !onEditPage()) { log('✗ нет ни списка компьютеров, ни страницы компьютера'); return false; }
       await resumeRun(task);
       return true;
@@ -1334,11 +1375,11 @@
     const key = action + ':' + JSON.stringify(msg.plan || msg.cfg || '');
     if (isDuplicate(key)) return;
     if (action !== 'log' && action !== 'cfg' && action !== 'collect') log('команда: ' + action);
-    if (action === 'cfg') { cfg = Object.assign({}, DEFAULTS, msg.cfg || {}); post({ t: 'cfgAck', cfg: cfg }); }
+    if (action === 'cfg') { cfg = Object.assign({}, DEFAULTS, msg.cfg || {}); saveCfg(); post({ t: 'cfgAck', cfg: cfg }); }
     else if (action === 'collect') { publishList(true); }
     else if (action === 'clock') { syncClock().catch((e) => log('✗ часы: ' + e.message)); }
     else if (action === 'tariffs') { runCmd(() => collectTariffs(), 'тарифы'); }
-    else if (action === 'run') { runCmd(() => runPlan(msg.plan || []), 'запуск'); }
+    if (action === 'run') { if (msg.cfg) { cfg = Object.assign({}, DEFAULTS, msg.cfg); saveCfg(); } runCmd(() => runPlan(msg.plan || []), 'запуск'); }
     else if (action === 'survey') { runCmd(() => surveyOnly(msg.plan || []), 'сбор состояния'); }
     else if (action === 'stop') {
       state.abort = true;
@@ -1401,13 +1442,21 @@
   }
 
   function boot() {
+    loadCfg();
     if (IS_TOP && /^https?:$/i.test(location.protocol)) {
-      post({ t: 'log', text: 'исполнитель ' + VERSION + ' загрузился: ' + location.pathname, at: mskFmt(new Date(), true) });
+      post({ t: 'log', text: 'исполнитель ' + VERSION + ' загрузился: ' + location.pathname + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с', at: mskFmt(new Date(), true) });
     }
     syncClock();
 
     /* вложенный фрейм: одна проверка текста и тихое наблюдение 15 с, без периодических отчётов */
     if (!IS_TOP) return;   /* во вложенных фреймах ничего не читаем: данные тарифов берутся из верхнего фрейма */
+
+    if (authState() === 'none') {
+      const t = loadTask();
+      post({ t: 'log', text: 'открыта страница входа — сессия fogplay не активна' + (t ? ('; незавершённый прогон сохранён (комп ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?') + ')') : ''), at: mskFmt(new Date(), true) });
+      post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: (t && t.index) || 0, total: (t && t.total) || 0, name: '' });
+      return;
+    }
 
     if (loadTask()) { runCmd(() => resumeTask(), 'продолжение задачи'); return; }
 
