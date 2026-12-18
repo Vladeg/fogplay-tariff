@@ -12,6 +12,9 @@ const STATE_KEY = 'fogplay_state';
 const ALARM = 'fpt_due';
 const MSK = 'Europe/Moscow';
 const SITE = 'https://fogplay.mts.ru/*';
+const FH_SITE = 'https://foghub.ru/*';
+const FH_FACTOR = 1.25;      /* цена на foghub = тариф fogplay с поправкой сервиса */
+const TARIFF_MIN = 28;       /* минимальный тариф платформы */
 const LOOKBACK_MIN = 24 * 60;  /* опоздавшую границу ищем за последние сутки */
 const SKIP_AHEAD_MIN = 60;     /* до следующей смены осталось <= часа — позднюю не применяем, ждём ближайшую */
 
@@ -19,6 +22,13 @@ let lastWarn = 0;
 let lastSched = '';
 
 function pad(x) { x = Number(x); return (x < 10 ? '0' : '') + x; }
+
+/* цена для foghub из тарифа fogplay: округление до целого (37,5 → 38) */
+function fhPrice(tariff) {
+  const t = Number(tariff);
+  if (!isFinite(t) || t <= 0) return 0;
+  return Math.round(t * FH_FACTOR);
+}
 
 function mskParts(d) {
   const s = new Intl.DateTimeFormat('en-GB', { timeZone: MSK, hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
@@ -110,6 +120,31 @@ function start(atClock, due) {
         return;
       }
       say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', '));
+    });
+  });
+  startFh(atClock, due);
+}
+
+/* foghub: та же граница, но цена = тариф с поправкой сервиса.
+   Только одно поле формы, только кнопка «Сохранить» — делает foghub.js */
+function startFh(atClock, due) {
+  chrome.tabs.query({ url: FH_SITE }, (tabs) => {
+    const tab = tabs && tabs[0];
+    if (!tab || tab.id === undefined) { say('foghub: вкладка cabinets не открыта — цена FH на ' + atClock + ' не обновлена'); return; }
+    const items = [];
+    due.rows.forEach((r) => {
+      const price = fhPrice(r.price);
+      if (!price) return;
+      if (r.price < TARIFF_MIN) { say('foghub: ' + r.name + ' — тариф ' + r.price + ' ниже минимума платформы ' + TARIFF_MIN + ', пропущено'); return; }
+      const key = String(r.name).toUpperCase();
+      let item = items.find((i) => String(i.name).toUpperCase() === key);
+      if (!item) { item = { name: r.name, price: price }; items.push(item); }
+      else item.price = price;
+    });
+    if (!items.length) { say('foghub: менять нечего — ни одна строка не даёт цены'); return; }
+    chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, __seq: Date.now() + '-fdbg' + Math.floor(Math.random() * 1e6) }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok) { say('foghub: вкладка не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры» foghub'); return; }
+      say('foghub ' + atClock + ': цена FH у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + i.price).join(', '));
     });
   });
 }

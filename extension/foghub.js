@@ -1,0 +1,387 @@
+/* FogHub — исполнитель во вкладке cabinets (MAIN world).
+   Менят ТОЛЬКО одно поле формы: «Цена для игрока в FH за час».
+   Никаких галочек, никаких прямых запросов: значение пишется в поле и
+   нажимается кнопка «Сохранить» — ровно как это делает человек. */
+(function () {
+  'use strict';
+  const VERSION = '4.4.0';
+  if (window.__fptFhReady) { return; }
+  window.__fptFhReady = VERSION;
+
+  const MSK_TZ = 'Europe/Moscow';
+  const CMD_ATTR = 'data-fpt-cmd';
+  const EVT_ATTR = 'data-fpt-evt';
+
+  const PRICE_NAME = 'Pc[streaming_price]';
+  const PRICE_ID = 'pc-streaming_price';
+  const SITE_MIN = 30;      /* минимум, который принимает сам foghub */
+  const SITE_MAX = 600;     /* максимум foghub */
+  const LIST_PATH = '/pc/index';
+
+  const DEFAULTS = { minGapMs: 5000, maxGapMs: 7000, attempts: 2 };
+  let cfg = Object.assign({}, DEFAULTS);
+
+  /* ── утилиты ── */
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const randInt = (a, b) => a + Math.floor(Math.random() * Math.max(0, b - a + 1));
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.prototype.slice.call((root || document).querySelectorAll(sel));
+
+  const clock = { offsetMs: 0, source: 'не синхронизировано', syncedAt: 0 };
+  function mskFmt(d, withSec) {
+    const x = d || new Date(Date.now() + clock.offsetMs);
+    try {
+      return new Intl.DateTimeFormat('ru-RU', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', second: withSec ? '2-digit' : undefined, hour12: false }).format(x);
+    } catch (e) {
+      const hh = (((x.getUTCHours() + 3) % 24) + 24) % 24;
+      const pad = (n) => (n < 10 ? '0' : '') + n;
+      return pad(hh) + ':' + pad(x.getUTCMinutes()) + (withSec ? ':' + pad(x.getUTCSeconds()) : '');
+    }
+  }
+
+  async function syncClock() {
+    const localNow = Date.now();
+    let real = null;
+    try {
+      const res = await fetch(location.origin + LIST_PATH, { method: 'GET', credentials: 'include', cache: 'no-store' });
+      const hd = res.headers && res.headers.get('date');
+      if (hd) { const t = Date.parse(hd); if (!isNaN(t)) real = t; }
+    } catch (e) {}
+    if (real !== null) { clock.offsetMs = real - localNow; clock.source = 'сервер ' + location.hostname; clock.syncedAt = Date.now(); }
+    else { clock.offsetMs = 0; clock.source = 'локальные часы (foghub время не сообщил)'; }
+    return clock;
+  }
+
+  /* ── обмен с мостом: атрибут documentElement с очередью ── */
+  const outbox = [];
+  let outboxBusy = false;
+  function pumpOutbox() {
+    if (outboxBusy) return;
+    outboxBusy = true;
+    const step = () => {
+      if (!outbox.length) { outboxBusy = false; return; }
+      const payload = outbox.shift();
+      try { document.documentElement.setAttribute(EVT_ATTR, JSON.stringify(payload)); } catch (e) {}
+      setTimeout(() => {
+        try { document.documentElement.removeAttribute(EVT_ATTR); } catch (e) {}
+        setTimeout(step, 70);
+      }, 70);
+    };
+    step();
+  }
+  function post(d) { outbox.push(Object.assign({ at: mskFmt(new Date(), true) }, d)); pumpOutbox(); }
+  function log(text, kind) { post({ t: 'log', site: 'fh', text: text, kind: kind || '' }); }
+
+  async function flushOutbox(ms) {
+    const t0 = Date.now();
+    while (outbox.length && Date.now() - t0 < (ms || 6000)) await sleep(120);
+  }
+
+  let lastActionAt = 0;
+  async function gap(label) {
+    const lo = Math.max(0, cfg.minGapMs || 0), hi = Math.max(lo, cfg.maxGapMs || lo);
+    let wait = randInt(lo, hi);
+    const since = Date.now() - lastActionAt;
+    if (since > 0 && since < lo) wait = Math.max(0, lo - since + randInt(0, 600));
+    if (label) log('пауза ' + (wait / 1000).toFixed(1) + ' с → ' + label);
+    lastActionAt = Date.now() + wait;
+    await sleep(wait);
+  }
+
+  /* ── задача переживает перезагрузку страницы (foghub перезагружает её при сохранении) ── */
+  const TASK_KEY = 'fptfh_task';
+  function saveTask(t) { try { sessionStorage.setItem(TASK_KEY, JSON.stringify(Object.assign({ at: Date.now() }, t))); } catch (e) {} }
+  function loadTask() {
+    let t = null;
+    try { const raw = sessionStorage.getItem(TASK_KEY); t = raw ? JSON.parse(raw) : null; } catch (e) { t = null; }
+    if (t && Date.now() - (t.at || 0) > 600000) { clearTask(); return null; }
+    return t;
+  }
+  function clearTask() { try { sessionStorage.removeItem(TASK_KEY); } catch (e) {} }
+
+  const state = { running: false, abort: false, plan: [], index: 0, total: 0, phase: 'open', item: null, key: '', heartbeat: null };
+  let taskActive = false;
+
+  /* ── страницы и карточки ── */
+  function onListPage() { return /^\/pc\/index/i.test(location.pathname); }
+  function editId() {
+    const m = /\/pc\/update\b/i.exec(location.pathname) ? /[?&]id=(\d+)/.exec(location.href) : null;
+    return m ? m[1] : '';
+  }
+  function onUpdatePage() { return /\/pc\/update/i.test(location.pathname) && !!editId(); }
+
+  const NAME_RE = /([A-Za-z][A-Za-z0-9]{1,11}X\d{1,4})/i;
+  function nameOf(text) { const m = NAME_RE.exec(String(text || '')); return m ? m[1] : norm(text); }
+
+  function pricePair(rowText) {
+    const mts = /MTS[:\s]*(\d{1,4})/i.exec(rowText);
+    const fh = /FH[:\s]*(\d{1,4})/i.exec(rowText);
+    return { mts: mts ? parseInt(mts[1], 10) : null, fh: fh ? parseInt(fh[1], 10) : null };
+  }
+
+  function readRows() {
+    const out = [];
+    const seen = new Set();
+    $$('a[href*="/pc/view"], a[href*="/pc/update"]').forEach((a) => {
+      const idm = /[?&]id=(\d+)/.exec(a.getAttribute('href') || '');
+      if (!idm) return;
+      const id = idm[1];
+      let row = a.closest('tr') || a.parentElement;
+      let hops = 0;
+      while (row && hops < 5 && row.querySelectorAll('a[href*="/pc/view"], a[href*="/pc/update"]').length > 3) { row = row.parentElement; hops++; }
+      const rowText = norm(row ? (row.innerText || row.textContent) : '');
+      const name = nameOf(a.innerText || a.textContent);
+      if (!name || seen.has(name.toLowerCase())) return;
+      seen.add(name.toLowerCase());
+      const pr = pricePair(rowText);
+      const status = /FH не доступен/i.test(rowText) ? 'FH не доступен'
+        : /Требуется обновление/i.test(rowText) ? 'Требуется обновление'
+        : /Онлайн/i.test(rowText) ? 'Онлайн' : '';
+      out.push({ name: name, id: id, mts: pr.mts, fh: pr.fh, status: status, href: a.getAttribute('href') });
+    });
+    out.sort((a, b) => String(a.name).localeCompare(String(b.name), 'ru', { numeric: true }));
+    return out;
+  }
+
+  function publishList() {
+    post({
+      t: 'fhList',
+      href: location.href,
+      msk: mskFmt(new Date(), true),
+      clockSource: clock.source,
+      version: VERSION,
+      running: state.running,
+      computers: readRows()
+    });
+  }
+
+  /* ── форма цены ── */
+  function priceInput() {
+    return $('#' + PRICE_ID) || $$('input[name="' + PRICE_NAME + '"]').filter((i) => i.type === 'text')[0] || null;
+  }
+  function saveButton(form) {
+    const b = $$('button[type="submit"]', form).filter((x) => /сохран/i.test(norm(x.innerText)))[0];
+    return b || $$('button[type="submit"]', form)[0] || null;
+  }
+  function formNode() {
+    const i = priceInput();
+    if (!i) return null;
+    return i.closest('form') || null;
+  }
+  function readPrice() {
+    const i = priceInput();
+    if (!i) return null;
+    const m = /(\d{1,4})/.exec(norm(i.value));
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  function setInputValue(input, value) {
+    if (!input) return false;
+    try { if (input._valueTracker) input._valueTracker.setValue(''); } catch (e) {}
+    const proto = HTMLInputElement.prototype;
+    let set = null;
+    try { const d = Object.getOwnPropertyDescriptor(proto, 'value'); set = d && d.set; } catch (e) {}
+    try { if (set) set.call(input, value); else input.value = value; } catch (e) { try { input.value = value; } catch (e2) { return false; } }
+    ['input', 'change'].forEach((t) => { try { input.dispatchEvent(new Event(t, { bubbles: true })); } catch (e) {} });
+    return true;
+  }
+
+  /* ── один компьютер: открыть карточку → записать цену → «Сохранить» ── */
+  function stage() {
+    saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: state.phase, item: state.item });
+  }
+
+  function report(name, ok, note) {
+    post({ t: 'fhPcStatus', name: name, ok: !!ok, last: note || '' });
+  }
+
+  function finishRun() {
+    if (state.heartbeat) { clearInterval(state.heartbeat); state.heartbeat = null; }
+    state.running = false; state.plan = []; state.index = 0; state.total = 0; state.phase = 'open'; state.item = null;
+    clearTask();
+    post({ t: 'fhDone' });
+  }
+
+  async function verifyPhase() {
+    const it = state.item;
+    if (!it) { state.index++; state.phase = 'open'; stage(); return; }
+    const now = readPrice();
+    if (now === null) { log('✗ ' + it.name + ': после сохранения поле цены не найдено', 'err'); report(it.name, false, 'поле цены не найдено'); state.index++; state.phase = 'open'; stage(); return; }
+    if (now === it.price) { log('✓ ' + it.name + ': цена FH = ' + now + ' подтверждена'); report(it.name, true, 'FH ' + now); }
+    else { log('✗ ' + it.name + ': после сохранения на сайте ' + now + ', ожидалось ' + it.price, 'err'); report(it.name, false, 'FH ' + now + ' вместо ' + it.price); }
+    state.index++; state.phase = 'open'; stage();
+    await gap('вернуться к списку');
+    await flushOutbox(6000);
+    location.href = location.origin + LIST_PATH;
+  }
+
+  async function applyPhase() {
+    const it = state.item;
+    const i = priceInput();
+    if (!i) { log('✗ ' + (it ? it.name : '?') + ': на странице настройки нет поля «Цена для игрока в FH за час»', 'err'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); location.href = location.origin + LIST_PATH; return; }
+    const form = formNode();
+    const btn = form ? saveButton(form) : null;
+    if (!btn) { log('✗ ' + (it ? it.name : '?') + ': кнопка «Сохранить» не найдена — ничего не меняем', 'err'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); location.href = location.origin + LIST_PATH; return; }
+
+    const now = readPrice();
+    if (now === it.price) {
+      log(it.name + ': цена FH уже ' + now + ' — сохранять не нужно');
+      report(it.name, true, 'уже ' + now);
+      state.index++; state.phase = 'open'; stage();
+      await gap('вернуться к списку');
+      await flushOutbox(6000);
+      location.href = location.origin + LIST_PATH;
+      return;
+    }
+    if (it.price < SITE_MIN || it.price > SITE_MAX) {
+      log('⚠ ' + it.name + ': пропуск — ' + it.price + ' вне коридора foghub (' + SITE_MIN + '…' + SITE_MAX + ')', 'warn');
+      report(it.name, false, 'вне коридора ' + SITE_MIN + '…' + SITE_MAX);
+      state.index++; state.phase = 'open'; stage();
+      await gap('к списку');
+      location.href = location.origin + LIST_PATH;
+      return;
+    }
+
+    log('шаг ' + (state.index + 1) + '/' + state.total + ': ' + it.name + ' (id ' + editId() + ') FH ' + (now === null ? '?' : now) + ' → ' + it.price);
+    await gap('записать цену ' + it.name);
+    setInputValue(i, String(it.price));
+    i.dispatchEvent(new Event('blur', { bubbles: true }));
+    const back = readPrice();
+    if (back !== it.price) { log('✗ ' + it.name + ': поле цены не приняло значение (' + back + ')', 'err'); report(it.name, false, 'поле не приняло значение'); state.index++; state.phase = 'open'; stage(); await gap('к списку'); location.href = location.origin + LIST_PATH; return; }
+
+    state.phase = 'verify'; stage();          /* индекс НЕ сдвигаем: проверка идёт по этому же компу */
+    log('нажимаю «Сохранить» для ' + it.name);
+    try { btn.click(); } catch (e) { log('✗ ' + it.name + ': клик по «Сохранить» не удался: ' + (e && e.message || e), 'err'); }
+  }
+
+  async function openPhase() {
+    if (state.index >= state.total) { log('все компьютеры пройдены'); finishRun(); return; }
+    const it = state.plan[state.index];
+
+    if (!onListPage()) {
+      log('перехожу к списку компьютеров foghub');
+      await gap('к списку');
+      await flushOutbox(6000);
+      location.href = location.origin + LIST_PATH;
+      return;
+    }
+    const rows = readRows();
+    const row = rows.filter((r) => String(r.name).toLowerCase() === String(it.name).toLowerCase())[0];
+    if (!row) {
+      log('⚠ ' + it.name + ': в списке foghub не найден — пропуск', 'warn');
+      report(it.name, false, 'нет в списке foghub');
+      state.index++; stage();
+      return openPhase();
+    }
+    if (row.status === 'FH не доступен' || row.status === 'Требуется обновление') {
+      log('⚠ ' + it.name + ': пропуск — статус «' + row.status + '»', 'warn');
+      report(it.name, false, 'статус «' + row.status + '»');
+      state.index++; stage();
+      return openPhase();
+    }
+
+    state.item = { name: row.name, id: row.id, price: it.price };
+    state.phase = 'apply'; stage();
+    log('открываю настройку ' + row.name + ' (id ' + row.id + ', сейчас FH ' + (row.fh === null ? '?' : row.fh) + ')');
+    await gap('открыть ' + row.name);
+    await flushOutbox(6000);
+    location.href = location.origin + '/pc/update?id=' + encodeURIComponent(row.id);
+  }
+
+  async function proceed() {
+    if (!state.running) return;
+    if (state.abort) { log('остановлено по вашей команде'); finishRun(); return; }
+    if (state.phase === 'verify' && onUpdatePage()) { await verifyPhase(); return proceed(); }
+    if (state.phase === 'apply' && onUpdatePage()) { await applyPhase(); return proceed(); }
+    await openPhase();
+    return proceed();
+  }
+
+  function startRun(plan) {
+    state.key = 'fh' + Date.now();
+    state.running = true; state.abort = false;
+    state.plan = plan; state.index = 0; state.total = plan.length; state.phase = 'open'; state.item = null;
+    log('FH старт: ' + plan.length + ' компов · ' + plan.map((p) => p.name + '→' + p.price).join(', ') + ' · по Москве ' + mskFmt(new Date(), true) + ' (' + clock.source + ')');
+    state.heartbeat = setInterval(() => post({ t: 'fhAlive', index: state.index + 1, total: state.total, name: (state.plan[state.index] || {}).name || '', key: state.key }), 5000);
+    stage();
+    proceed().catch((e) => { log('✗ FH запуск прерван: ' + e.message); finishRun(); });
+  }
+
+  async function resumeRun(task) {
+    state.key = task.key || ('fh' + Date.now());
+    state.running = true; state.abort = false;
+    state.plan = task.plan || []; state.total = task.total || state.plan.length;
+    state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
+    state.phase = task.phase || 'open'; state.item = task.item || null;
+    log('продолжаю FH запуск (страница перезагрузилась): комп ' + (state.index + 1) + ' из ' + state.total + ' · фаза ' + state.phase);
+    state.heartbeat = setInterval(() => post({ t: 'fhAlive', index: state.index + 1, total: state.total, name: (state.plan[state.index] || {}).name || '', key: state.key }), 5000);
+    await proceed().catch((e) => { log('✗ FH продолжение прервано: ' + e.message); finishRun(); });
+  }
+
+  /* ── команды ── */
+  const recentCmds = new Map();
+  function isDuplicate(key) {
+    const now = Date.now();
+    recentCmds.forEach((v, k) => { if (now - v > 4000) recentCmds.delete(k); });
+    if (recentCmds.has(key)) return true;
+    recentCmds.set(key, now);
+    return false;
+  }
+
+  function handleCmd(msg) {
+    if (!msg || !msg.cmd) return;
+    if (msg.__seq) { if (lastSeqSeen(msg.__seq)) return; }
+    const action = msg.cmd;
+    if (action !== 'log' && action !== 'cfg' && action !== 'collect') log('команда: ' + action);
+    if (action === 'cfg') { cfg = Object.assign({}, DEFAULTS, msg.cfg || {}); post({ t: 'fhCfgAck', cfg: cfg }); }
+    else if (action === 'collect' || action === 'ping') { publishList(); }
+    else if (action === 'run') {
+      const items = (msg.plan || []).map((p) => ({ name: p.name, price: Number(p.price) })).filter((p) => p.name && p.price > 0);
+      if (!items.length) { log('FH запуск не начался: нет ни одной цены', 'err'); return; }
+      if (state.running) { log('FH уже выполняется — «Стоп» для прерывания'); return; }
+      syncClock().then(() => startRun(items));
+    }
+    else if (action === 'stop') { state.abort = true; clearTask(); log('FH остановка запрошена'); }
+    else if (action === 'survey') { publishList(); }
+  }
+
+  const seqs = new Set();
+  function lastSeqSeen(s) {
+    if (seqs.has(s)) return true;
+    seqs.add(s);
+    if (seqs.size > 200) { const first = seqs.values().next().value; seqs.delete(first); }
+    return false;
+  }
+
+  document.addEventListener('fptfh:cmd', (ev) => { const d = (ev && ev.detail) || {}; if (!isDuplicate(JSON.stringify(d))) handleCmd(d); });
+
+  new MutationObserver((records) => {
+    records.forEach((r) => {
+      if (r.type !== 'attributes' || r.attributeName !== CMD_ATTR) return;
+      let msg = null;
+      try { msg = JSON.parse(document.documentElement.getAttribute(CMD_ATTR) || 'null'); } catch (e) { msg = null; }
+      try { document.documentElement.removeAttribute(CMD_ATTR); } catch (e) {}
+      if (msg && !isDuplicate(String(msg.__seq || '') + ':' + String(msg.cmd || ''))) handleCmd(msg);
+    });
+  }).observe(document.documentElement, { attributes: true, attributeFilter: [CMD_ATTR] });
+
+  const IS_TOP = (function () { try { return window.self === window.top; } catch (e) { return false; } })();
+
+  function boot() {
+    if (!IS_TOP) return;
+    if (!/^https?:$/i.test(location.protocol)) return;
+    if (/\/site\/login|\/login/i.test(location.pathname)) { log('FH: открыта страница входа — сессия в cabinets не активна', 'err'); return; }
+    log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname);
+    syncClock().then(() => {
+      const t = loadTask();
+      if (t && t.action === 'run') { taskActive = true; resumeRun(t); return; }
+      publishList();
+      setInterval(() => { if (!state.running && !document.hidden) publishList(); }, 60000);
+    });
+  }
+
+  window.addEventListener('error', (e) => { try { log('✗ ошибка страницы foghub: ' + (e.message || e.type)); } catch (x) {} });
+  window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание foghub: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
+  setTimeout(boot, 1200);
+})();

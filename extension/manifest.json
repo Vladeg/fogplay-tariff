@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FogPlay — смена тарифов и времени",
-  "version": "4.3.0",
-  "description": "Страница расширения со списком компьютеров: клик по компьютеру — тариф и время. Выполнение во вкладке кабинета.",
+  "version": "4.4.0",
+  "description": "Страница расширения со списком компьютеров: клик по компьютеру — тариф и время. Выполнение во вкладке кабинета fogplay и foghub.",
   "permissions": ["storage", "tabs", "alarms"],
   "action": {
     "default_title": "FogPlay — панель компьютеров"
@@ -29,6 +29,23 @@
       "js": ["bridge.js"],
       "run_at": "document_idle",
       "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": ["https://foghub.ru/*", "https://www.foghub.ru/*"],
+      "js": ["foghub.js"],
+      "run_at": "document_idle",
+      "all_frames": false,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://foghub.ru/*", "https://www.foghub.ru/*"],
+      "js": ["foghub-bridge.js"],
+      "run_at": "document_idle",
+      "all_frames": false,
       "match_about_blank": true,
       "match_origin_as_fallback": true
     }

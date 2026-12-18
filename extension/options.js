@@ -3,15 +3,29 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.3.0';
+  const VERSION = '4.4.0';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
   const STATE_KEY = 'fogplay_state';
+  const FH_STATE_KEY = 'fogplay_fh_state';
+  const TARIFF_MIN = 28;   /* минимальный тариф платформы */
+  const FH_FACTOR = 1.25;  /* цена foghub = тариф fogplay с поправкой сервиса */
+
+  /* цена для foghub из тарифа fogplay (37,5 → 38) */
+  function fhPrice(tariff) {
+    const t = Number(tariff);
+    if (!isFinite(t) || t <= 0) return 0;
+    return Math.round(t * FH_FACTOR);
+  }
 
   let computers = [];
   let tariffs = [];
   let plans = {};
+  let fhComputers = [];
+  let fhTabId = null;
+  let fhConnected = false;
+  let fhLastSeen = 0;
   let settings = { minGapMs: 5000, maxGapMs: 7000, attempts: 2 };
   let clockText = '—';
   let clockSource = '';
@@ -72,6 +86,41 @@
     });
   }
 
+  /* ── вкладка cabinets foghub ── */
+  function refreshFhTabs(cb) {
+    chrome.tabs.query({ url: 'https://foghub.ru/*' }, (list) => {
+      const sel = $('#fhtab');
+      const fhTabs = list || [];
+      if (sel) {
+        sel.innerHTML = '';
+        fhTabs.forEach((t) => { const o = el('option', null, '#' + t.id + ' · ' + (t.url || '').replace('https://', '')); o.value = String(t.id); sel.appendChild(o); });
+        if (!fhTabs.length) { sel.appendChild(el('option', null, 'нет вкладок foghub.ru')); sel.disabled = true; }
+        else {
+          sel.disabled = false;
+          const pref = fhTabs.find((t) => /pc\/index/i.test(t.url || '')) || fhTabs.find((t) => /pc\//i.test(t.url || '')) || fhTabs[0];
+          if (!fhTabId || !fhTabs.some((t) => t.id === fhTabId)) fhTabId = pref.id;
+          sel.value = String(fhTabId);
+        }
+      }
+      if (!fhTabs.length) fhTabId = null;
+      if (cb) cb();
+    });
+  }
+
+  function cmdFh(payload, cb) {
+    if (!fhTabId) { if (cb) cb(false); return false; }
+    chrome.tabs.sendMessage(fhTabId, { t: 'cmd', ...payload }, (resp) => {
+      if (chrome.runtime.lastError) {
+        addLog('', 'foghub: вкладка ' + fhTabId + ' не отвечает: ' + chrome.runtime.lastError.message, 'err');
+        fhConnected = false; fhTabId = null; refreshFhTabs();
+        if (cb) cb(false);
+        return;
+      }
+      if (cb) cb(true, resp);
+    });
+    return true;
+  }
+
   /* ── приём событий ── */
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.t !== 'evt' || !msg.detail) return;
@@ -101,7 +150,7 @@
       if (names !== prev) { renderList(); addLog('', 'список: ' + computers.length + ' компов — ' + computers.map((c) => c.name + (c.id ? '#' + c.id : '')).join(', ')); }
       else updatePcHeaders();
     } else if (d.t === 'log') {
-      addLog(d.at, d.text);
+      addLog(d.at, (d.site === 'fh' ? 'foghub: ' : '') + d.text);
     } else if (d.t === 'progress') {
       runIndex = d.index || 0; runTotal = d.total || 0; runName = d.name || '';
       addLog('', '(' + d.index + '/' + d.total + ') ' + d.name);
@@ -153,6 +202,23 @@
     } else if (d.t === 'hb') {
       /* тихий сигнал жизни из вкладки кабинета: список не перечитываем, в журнал не пишем */
       connected = true; lastSeenAt = Date.now();
+    } else if (d.t === 'fhList') {
+      fhConnected = true; fhLastSeen = Date.now();
+      fhComputers = (d.computers || []).filter((c) => c && c.name);
+      clockText = d.msk || clockText;
+      renderState(); renderList();
+    } else if (d.t === 'fhPcStatus') {
+      addLog(d.at, 'foghub: ' + d.name + ' — ' + (d.ok ? 'цена обновлена' : 'пропуск/ошибка') + (d.last ? (' (' + d.last + ')') : ''), d.ok ? 'ok' : 'warn');
+    } else if (d.t === 'fhAlive') {
+      fhConnected = true; fhLastSeen = Date.now();
+      renderState();
+    } else if (d.t === 'fhDone') {
+      fhConnected = true; fhLastSeen = Date.now();
+      addLog('', 'foghub: прогон цен завершён', 'ok');
+      cmdFh({ cmd: 'collect' });
+      renderState();
+    } else if (d.t === 'fhBridge') {
+      fhConnected = true; fhLastSeen = Date.now(); renderStatus(); renderState();
     } else if (d.t === 'bridge') {
       addLog('', 'мост во вкладке кабинета активен: ' + (d.href || ''));
       connected = true; lastSeenAt = Date.now(); renderStatus();
@@ -298,6 +364,34 @@
     return { now: now, want: want, diff: diff, planned: planned, next: next };
   }
 
+  /* цена, которая должна быть на foghub для этого компьютера сейчас */
+  function expectedFh(name, mins) {
+    const rows = (plans[name] || []).filter((i) => (i.name && String(i.name) !== '') || (i.price && !isNaN(Number(i.price))));
+    const a = activeRow(rows, mins == null ? mskNow().mins : mins);
+    if (!a) return 0;
+    return fhPrice(Number(a.iv.price) || 0);
+  }
+
+  function fhSnapshot() {
+    const now = mskNow();
+    const byName = new Map(fhComputers.map((c) => [String(c.name).toUpperCase(), c]));
+    const diff = [];
+    const skip = [];
+    let total = 0;
+    Object.keys(plans).forEach((name) => {
+      if (!(plans[name] || []).length) return;
+      const want = expectedFh(name, now.mins);
+      if (!want) return;
+      const c = byName.get(String(name).toUpperCase());
+      if (!c) { skip.push({ name: name, reason: 'нет в списке foghub' }); return; }
+      total++;
+      if (c.status === 'FH не доступен' || c.status === 'Требуется обновление') { skip.push({ name: name, reason: 'статус «' + c.status + '»' }); return; }
+      if (c.fh === null || c.fh === undefined) { skip.push({ name: name, reason: 'цена FH на foghub не читается' }); return; }
+      if (c.fh !== want) diff.push({ name: name, site: c.fh, want: want });
+    });
+    return { total: total, diff: diff, bad: diff.length, skip: skip };
+  }
+
   function seenAgo(sec) {
     if (sec < 45) return 'только что';
     const m = Math.round(sec / 60);
@@ -339,6 +433,14 @@
     set('#st_match', s.diff.length ? ('расхождений ' + s.diff.length) : (computers.length ? 'совпадает всё' : 'нет данных'),
       s.diff.length ? s.diff.map((d) => d.name + ' (' + d.site + ' → ' + d.want + ')').join(', ') : (computers.length ? 'по списку кабинета' : 'нажмите «Обновить список»'),
       s.diff.length ? 'bad' : (computers.length ? 'good' : 'warn'));
+
+    const fh = fhSnapshot();
+    set('#st_fh', fh.total ? (fh.bad ? 'расхождений ' + fh.bad : 'совпадает всё') : 'нет данных',
+      fh.total
+        ? (fh.bad ? fh.diff.slice(0, 6).map((d) => d.name + ' (' + d.site + ' → ' + d.want + ')').join(', ') : (fh.total + ' компов, цены по формуле тариф × 1,25'))
+        : 'откройте вкладку foghub.ru/pc/index',
+      fh.total ? (fh.bad ? 'bad' : 'good') : 'warn');
+    if (fh.skip.length) set('#st_fh', 'пропусков ' + fh.skip.length, fh.skip.slice(0, 6).map((s) => s.name + ' — ' + s.reason).join(', '), 'warn');
 
     set('#st_run', running ? (runIndex + ' / ' + runTotal) : 'не выполняется',
       running ? ('сейчас ' + (runName || '—') + ' · сохранено ' + runDone) : (failedNames.length ? ('пропущены: ' + failedNames.join(', ')) : 'СТАРТ — прогнать план по расписанию'),
@@ -514,10 +616,26 @@
       const parts = sel.split('|');
       return { name: parts[0] || '', price: parseInt(parts[1], 10) || 0, start: time1.read(), end: time2.read(), id: iv.id || '' };
     };
-    const save = () => { plans[name][index] = read(); savePlans(); };
+    const save = () => {
+      const r = read();
+      plans[name][index] = r;
+      if (r.price && r.price < TARIFF_MIN) addLog(name, '⚠ тариф ' + r.price + ' ниже минимума платформы ' + TARIFF_MIN + ' — строку надо исправить, на foghub цена не будет выставлена', 'warn');
+      savePlans();
+    };
     const deb = debounce(save, 250);
 
     const price = el('select', 'price');
+    const fhChip = el('span', 'fhchip', '');
+    const syncFh = () => {
+      const t = parseInt(String(price.value || '').split('|')[1], 10) || 0;
+      if (!t) { fhChip.textContent = ''; return; }
+      const fh = fhPrice(t);
+      fhChip.textContent = '→ FH ' + fh;
+      fhChip.className = 'fhchip' + (t < TARIFF_MIN ? ' low' : '');
+      fhChip.title = t < TARIFF_MIN
+        ? ('тариф ' + t + ' ниже минимума платформы ' + TARIFF_MIN + ' — исправьте')
+        : ('цена foghub = ' + t + ' × ' + FH_FACTOR + ' = ' + fh);
+    };
     const keyOf = (t) => String(t.name == null ? t.price : t.name) + '|' + String(t.price);
     if (!tariffs.length) {
       const o = el('option', null, 'нет тарифов'); o.value = ''; price.appendChild(o);
@@ -542,7 +660,8 @@
         addLog(name, '⚠ сохранённый тариф ' + (iv.name || iv.price) + ' не найден среди тарифов страницы «Тарифы»: ' + tariffs.map((x) => x.label).join(', ') + ' — строка не будет выполнена, пока не выберете тариф', 'warn');
       }
     }
-    price.addEventListener('change', save);
+    price.addEventListener('change', () => { syncFh(); save(); });
+    syncFh();
 
     const time1 = timeCell(iv.start, deb, save);
     const time2 = timeCell(iv.end, deb, save);
@@ -553,6 +672,7 @@
 
     row.appendChild(el('span', 'lbl', 'тариф'));
     row.appendChild(price);
+    row.appendChild(fhChip);
     row.appendChild(el('span', 'lbl', 'начало'));
     row.appendChild(time1.node);
     row.appendChild(el('span', 'arrow', '→'));
@@ -698,6 +818,23 @@
     renderProgress();
     sendSettings();
     cmd({ cmd: 'run', plan: clean }, (ok) => { if (!ok) addLog('', 'команда запуска не дошла до вкладки кабинета', 'err'); });
+    runFh(clean.map((p) => p.name));
+  }
+
+  /* foghub: по той же строке плана, но цена = тариф × 1,25 */
+  function runFh(names) {
+    if (!names || !names.length) return;
+    refreshFhTabs(() => {
+      if (!fhTabId) { addLog('', 'foghub: вкладка cabinets не найдена — откройте https://foghub.ru/pc/index', 'err'); return; }
+      const now = mskNow().mins;
+      const plan = names.map((n) => ({ name: n, price: expectedFh(n, now) })).filter((p) => p.price > 0);
+      const low = names.map((n) => ({ name: n, price: expectedFh(n, now) })).filter((p) => p.price > 0 && (p.price / FH_FACTOR) < TARIFF_MIN);
+      if (low.length) addLog('', 'foghub: пропущено из-за минимума платформы ' + TARIFF_MIN + ': ' + low.map((p) => p.name).join(', '), 'warn');
+      if (!plan.length) { addLog('', 'foghub: менять нечего — ни у одного компьютера нет активной строки с тарифом'); return; }
+      addLog('', 'foghub: запускаю установку цен (' + plan.length + ' компов) — ' + plan.map((p) => p.name + '→' + p.price).join(', '));
+      cmdFh({ cmd: 'cfg', cfg: settings });
+      cmdFh({ cmd: 'run', plan: plan }, (ok) => { if (!ok) addLog('', 'foghub: команда запуска не дошла до вкладки', 'err'); });
+    });
   }
 
   function runAll() {
@@ -715,20 +852,22 @@
 
   function renderRetry() { const b = $('#retry'); if (b) { b.disabled = !failedNames.length; b.textContent = failedNames.length ? ('Повторить пропущенных (' + failedNames.length + ')') : 'Повторить пропущенных'; } }
 
-  function sendSettings() { cmd({ cmd: 'cfg', cfg: settings }); }
+  function sendSettings() { cmd({ cmd: 'cfg', cfg: settings }); cmdFh({ cmd: 'cfg', cfg: settings }); }
 
   /* ── хранилище ── */
   function savePlans() { chrome.storage.local.set({ [PLANS_KEY]: plans }); renderSched(); renderState(); }
   function saveSettings() { chrome.storage.local.set({ [SETTINGS_KEY]: settings }); }
 
   function boot() {
-    chrome.storage.local.get([PLANS_KEY, SETTINGS_KEY, TARIFFS_KEY, STATE_KEY], (o) => {
+    chrome.storage.local.get([PLANS_KEY, SETTINGS_KEY, TARIFFS_KEY, STATE_KEY, FH_STATE_KEY], (o) => {
       plans = o[PLANS_KEY] || {};
       settings = Object.assign(settings, o[SETTINGS_KEY] || {});
       delete settings.autoRun; /* старый флаг больше не используется: расписание работает всегда */
       tariffs = dedupeTariffs(o[TARIFFS_KEY] || []);
       const st = o[STATE_KEY];
       if (st && st.computers) { computers = st.computers; clockText = st.msk || clockText; clockSource = st.clockSource || ''; lastSeenAt = st.at || 0; connected = true; }
+      const fst = o[FH_STATE_KEY];
+      if (fst && fst.computers) { fhComputers = fst.computers; fhLastSeen = fst.at || 0; fhConnected = true; }
       $('#gapmin').value = settings.minGapMs;
       $('#gapmax').value = settings.maxGapMs;
       $('#attempts').value = settings.attempts;
@@ -737,6 +876,10 @@
       refreshTabs(() => {
         addLog('', 'загрузка (из сохранённого): расширение ' + VERSION + ' · планов ' + Object.keys(plans).filter((n) => (plans[n] || []).length).length + ', компов ' + computers.length + ', тарифов ' + tariffs.length + ', вкладка ' + (tabId || '—'));
         if (tabId) cmd({ cmd: 'ping' });
+        refreshFhTabs(() => {
+          addLog('', 'foghub: компов из сохранённого списка ' + fhComputers.length + ', вкладка ' + (fhTabId || '—'));
+          if (fhTabId) cmdFh({ cmd: 'ping' });
+        });
       });
     });
   }
@@ -775,6 +918,16 @@
   $('#stop').addEventListener('click', () => { addLog('', 'запрос: стоп'); cmd({ cmd: 'stop' }); });
   $('#clearlog').addEventListener('click', () => { $('#log').innerHTML = ''; logLines = 0; renderLogCount(); });
   $('#tab').addEventListener('change', (e) => { tabId = parseInt(e.target.value, 10) || null; addLog('', 'выбрана вкладка ' + tabId); cmd({ cmd: 'ping' }); });
+  const fhSel = $('#fhtab');
+  if (fhSel) fhSel.addEventListener('change', (e) => { fhTabId = parseInt(e.target.value, 10) || null; addLog('', 'foghub: выбрана вкладка ' + fhTabId); cmdFh({ cmd: 'ping' }); });
+  const fhBtn = $('#fhlist');
+  if (fhBtn) fhBtn.addEventListener('click', () => {
+    refreshFhTabs(() => {
+      if (!fhTabId) { addLog('', 'foghub: вкладка cabinets не найдена — откройте https://foghub.ru/pc/index', 'err'); return; }
+      addLog('', 'foghub: запрашиваю список компьютеров и цены');
+      cmdFh({ cmd: 'collect' }, (ok) => { if (!ok) addLog('', 'foghub: вкладка не отвечает', 'err'); });
+    });
+  });
   $('#gapmin').addEventListener('change', (e) => { settings.minGapMs = clamp(parseInt(e.target.value, 10), 0, 60000); saveSettings(); sendSettings(); });
   $('#gapmax').addEventListener('change', (e) => { settings.maxGapMs = clamp(parseInt(e.target.value, 10), 0, 120000); saveSettings(); sendSettings(); });
   $('#attempts').addEventListener('change', (e) => { settings.attempts = clamp(parseInt(e.target.value, 10), 1, 5); saveSettings(); sendSettings(); renderPills(); });

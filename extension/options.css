@@ -138,6 +138,8 @@ main { padding: 16px 22px; max-width: none; }
 .row .lbl { font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: .5px; }
 .row .arrow { font-size: 18px; color: var(--accent); }
 .row .crosses { font-size: 12px; color: var(--warn); }
+.fhchip { font-size: 13px; padding: 3px 10px; border-radius: 999px; background: #17324a; color: #9fd0ff; white-space: nowrap; }
+.fhchip.low { background: #3a2417; color: var(--warn); }
 
 select.price { width: 150px; font-size: 15px; }
 input.hh, input.mm { width: 58px; text-align: center; font-size: 18px; }
