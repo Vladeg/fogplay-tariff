@@ -172,6 +172,7 @@ input.hh, input.mm { width: 58px; text-align: center; font-size: 18px; }
 .log.hidden { display: none; }
 .log div { padding: 2px 0; white-space: pre-wrap; }
 .log .t { color: #6b7f9a; }
+.log .rep { color: #6b7f9a; font-size: 12px; margin-left: 6px; }
 .log .ok { color: var(--ok); }
 .log .err { color: var(--err); }
 .log .warn { color: var(--warn); }

@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.7.1';
+  const VERSION = '4.7.2';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -238,8 +238,11 @@
     } else if (d.t === 'fhBridge') {
       fhConnected = true; fhLastSeen = Date.now(); renderStatus(); renderState();
     } else if (d.t === 'bridge') {
-      addLog('', 'мост во вкладке кабинета активен: ' + (d.href || ''));
-      connected = true; lastSeenAt = Date.now(); renderStatus();
+      const wasDown = !connected || (Date.now() - lastSeenAt > ALIVE_MS);
+      connected = true; lastSeenAt = Date.now();
+      /* обычный сигнал жизни кабинета в журнал не пишется: он раз в минуту только шумел */
+      if (wasDown) addLog('', 'связь с кабинетом fogplay восстановлена: ' + (d.href || ''));
+      renderStatus();
     } else {
       addLog('', 'событие: ' + d.t);
     }
@@ -830,11 +833,13 @@
 
   function logPaint(entry) {
     const box = $('#log');
-    const line = el('div', '', '<span class="t">' + esc(entry.at || '') + '</span> ' + esc(entry.text));
+    const line = el('div', '', '<span class="t">' + esc(entry.at || '') + '</span> ' + esc(entry.text) + '<span class="rep"></span>');
     if (entry.cls) line.className = entry.cls;
+    if (entry.count > 1) line.querySelector('.rep').textContent = ' ×' + entry.count;
     box.appendChild(line);
     logLines++;
     while (box.children.length > LOG_MAX) { box.removeChild(box.firstChild); logLines--; }
+    return line;
   }
 
   function mskStamp(d) {
@@ -845,6 +850,10 @@
     }
   }
 
+  /* одинаковые строки не плодят журнал: они складываются в одну с счётчиком (15 мин окно) */
+  const DEDUPE_MS = 15 * 60000;
+  const logSeen = new Map();
+
   function addLog(at, text, cls) {
     const stamp = at || mskStamp();
     let kind = cls || '';
@@ -853,8 +862,23 @@
       else if (/✗|⚠|останов|таймаут|не найден|нет ответов|ошибка|не удалось|не удалась/.test(text)) kind = 'err';
       else if (/пауза|шаг /.test(text)) kind = 'warn';
     }
+    const key = text.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 140);
+    const now = Date.now();
+    const hit = logSeen.get(key);
+    if (hit && hit.entry && now - hit.lastAt < DEDUPE_MS) {
+      hit.lastAt = now;
+      hit.count = (hit.count || 1) + 1;
+      hit.entry.count = hit.count;
+      hit.entry.at = stamp;
+      if (hit.node && hit.node.querySelector('.rep')) hit.node.querySelector('.rep').textContent = ' ×' + hit.count;
+      logSaveSoon();
+      renderLogCount();
+      return;
+    }
     logAppend(stamp, text, kind);
-    logPaint(logStore[logStore.length - 1]);
+    const entry = logStore[logStore.length - 1];
+    const node = logPaint(entry);
+    logSeen.set(key, { lastAt: now, count: 1, entry: entry, node: node });
     const box = $('#log');
     box.scrollTop = box.scrollHeight;
     renderLogCount();
@@ -868,7 +892,12 @@
         const box = $('#log');
         box.innerHTML = '';
         logLines = 0;
-        logStore.forEach(logPaint);
+        logSeen.clear();
+        logStore.forEach((entry) => {
+          const node = logPaint(entry);
+          const key = String(entry.text || '').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 140);
+          logSeen.set(key, { lastAt: Date.now(), count: entry.count || 1, entry: entry, node: node });
+        });
         box.scrollTop = box.scrollHeight;
         renderLogCount();
         addLog('', 'журнал восстановлен из хранилища (' + logLines + ' строк)');
@@ -880,6 +909,7 @@
   function logClear() {
     logStore = [];
     logLines = 0;
+    logSeen.clear();
     $('#log').innerHTML = '';
     try { chrome.storage.local.set({ [LOG_KEY]: [] }); } catch (e) {}
     renderLogCount();
@@ -1107,7 +1137,7 @@
   $('#clearlog').addEventListener('click', () => { logClear(); addLog('', 'журнал очищен (и в хранилище тоже)'); });
   const copyBtn = $('#copylog');
   if (copyBtn) copyBtn.addEventListener('click', () => {
-    const all = logStore.map((l) => (l.at || '') + ' ' + l.text).join('\n');
+    const all = logStore.map((l) => (l.at || '') + ' ' + l.text + (l.count > 1 ? (' (повторено ' + l.count + ' раз)') : '')).join('\n');
     if (!all) { addLog('', 'журнал пустой — копировать нечего'); return; }
     copyText(all, (ok) => addLog('', ok ? ('журнал скопирован в буфер обмена (' + logStore.length + ' строк)') : 'не удалось скопировать: браузер не дал доступ к буферу обмена', ok ? 'ok' : 'err'));
   });

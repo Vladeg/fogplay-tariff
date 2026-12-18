@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.7.1';
+  const VERSION = '4.7.2';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
