@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.6.0';
+  const VERSION = '4.6.1';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -948,8 +948,9 @@
       if (!s || !s.topic) { addLog('', 'ntfy: топик не настроен — впишите имя и нажмите «сохранить»', 'err'); if (cb) cb(false); return; }
       fetch('https://ntfy.sh/' + encodeURIComponent(s.topic), {
         method: 'POST',
-        headers: { title: title, priority: 'high', tags: 'warning' },
-        body: text,
+        headers: { 'content-type': 'application/json' },
+        /* текст можно кириллицей: он едет в теле JSON, а не в заголовках */
+        body: JSON.stringify({ title: title, message: text, priority: 4, tags: ['warning'] }),
       }).then((r) => {
         if (r.ok) { addLog('', 'ntfy: уведомление отправлено', 'ok'); if (cb) cb(true); return; }
         addLog('', 'ntfy: не отправлено — ответ ' + r.status + '. Проверьте, что этот топик подписан в приложении', 'err');
@@ -990,13 +991,13 @@
       renderStatus(); renderList(); renderOrphans(); renderRetry(); renderPills(); renderProgress(); renderSched();
       const v = $('#ver'); if (v) v.textContent = VERSION;
       ntLoad((s) => renderTgState(s));
-      refreshTabs(() => {
-        addLog('', 'загрузка (из сохранённого): расширение ' + VERSION + ' · планов ' + Object.keys(plans).filter((n) => (plans[n] || []).length).length + ', компов ' + computers.length + ', тарифов ' + tariffs.length + ', вкладка ' + (tabId || '—'));
-        if (tabId) cmd({ cmd: 'ping' });
+        refreshTabs(() => {
+          addLog('', 'загрузка (из сохранённого): расширение ' + VERSION + ' · планов ' + Object.keys(plans).filter((n) => (plans[n] || []).length).length + ', компов ' + computers.length + ', тарифов ' + tariffs.length + ', вкладка ' + (tabId || '—') + ' · пауза ' + Math.round(settings.minGapMs / 1000) + '–' + Math.round(settings.maxGapMs / 1000) + ' с');
+          if (tabId) { cmd({ cmd: 'cfg', cfg: settings }); cmd({ cmd: 'ping' }); }
+        });
         refreshFhTabs(() => {
           addLog('', 'foghub: компов из сохранённого списка ' + fhComputers.length + ', вкладка ' + (fhTabId || '—'));
           if (fhTabId) { cmdFh({ cmd: 'cfg', cfg: settings }); cmdFh({ cmd: 'ping' }); }
-        });
       });
     });
   }

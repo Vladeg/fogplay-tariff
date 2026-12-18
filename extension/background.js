@@ -65,8 +65,9 @@ function notifySite(site, text) {
     if (!nt) { say('нет настройки ntfy — уведомление не отправлено'); return; }
     fetch('https://ntfy.sh/' + encodeURIComponent(nt.topic), {
       method: 'POST',
-      headers: { title: NT_TITLE, priority: 'high', tags: 'warning' },
-      body: text,
+      headers: { 'content-type': 'application/json' },
+      /* текст уведомления — в теле JSON: в HTTP-заголовках кириллица запрещена */
+      body: JSON.stringify({ title: NT_TITLE, message: text, priority: 4, tags: ['warning'] }),
     }).then((r) => {
       if (r.ok) say('ntfy: уведомление отправлено');
       else say('ntfy: не отправлено — ответ ' + r.status + ' (проверьте, что топик подписан в приложении)');
