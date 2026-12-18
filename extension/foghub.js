@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.6.1';
+  const VERSION = '4.6.2';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
@@ -88,14 +88,16 @@
   }
 
   let lastActionAt = 0;
+  let stepNo = 0;
   async function gap(label) {
     const lo = Math.max(0, cfg.minGapMs || 0), hi = Math.max(lo, cfg.maxGapMs || lo);
-    let wait = randInt(lo, hi);
-    const since = Date.now() - lastActionAt;
-    if (since > 0 && since < lo) wait = Math.max(0, lo - since + randInt(0, 600));
-    if (label) log('пауза ' + (wait / 1000).toFixed(1) + ' с → ' + label);
-    lastActionAt = Date.now() + wait;
-    await sleep(wait);
+    const target = randInt(lo, hi);
+    let waited = 0;
+    if (lastActionAt) { const since = Date.now() - lastActionAt; waited = Math.max(0, target - since); }
+    const actual = (lastActionAt ? Date.now() - lastActionAt : 0) + waited;
+    if (label) log('пауза ' + (waited / 1000).toFixed(1) + ' с (шаг #' + ++stepNo + ', интервал ' + (actual / 1000).toFixed(1) + ' с при норме ' + (lo / 1000) + '–' + (hi / 1000) + ') → ' + label);
+    lastActionAt = Date.now() + waited;
+    await sleep(waited);
   }
 
   /* ── задача переживает перезагрузку страницы (foghub перезагружает её при сохранении) ── */
@@ -396,11 +398,12 @@
   async function resumeRun(task) {
     state.key = task.key || ('fh' + Date.now());
     if (task.cfg) { cfg = Object.assign({}, DEFAULTS, task.cfg); saveCfg(); }
-    state.running = true; state.abort = false;
+    state.running = true; state.abort = !!task.abort;
+    if (state.abort) { log('FH: остановка была запрошена ранее — продолжаю остановку'); finishRun(); return true; }
     state.plan = task.plan || []; state.total = task.total || state.plan.length;
     state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
     state.phase = task.phase || 'open'; state.item = task.item || null;
-    log('продолжаю FH запуск (страница перезагрузилась): комп ' + (state.index + 1) + ' из ' + state.total + ' · фаза ' + state.phase);
+    log('продолжаю FH запуск (страница перезагрузилась): комп ' + Math.min(state.index + 1, state.total) + ' из ' + state.total + ' · фаза ' + state.phase);
     state.heartbeat = setInterval(() => post({ t: 'fhAlive', index: state.index + 1, total: state.total, name: (state.plan[state.index] || {}).name || '', key: state.key }), 5000);
     await proceed().catch((e) => { log('✗ FH продолжение прервано: ' + e.message); finishRun(); });
   }
@@ -429,7 +432,13 @@
       if (msg.cfg) { cfg = Object.assign({}, DEFAULTS, msg.cfg); saveCfg(); }
       syncClock().then(() => startRun(items));
     }
-    else if (action === 'stop') { state.abort = true; clearTask(); log('FH остановка запрошена'); }
+    else if (action === 'stop') {
+      state.abort = true;
+      /* остановка должна пережить перезагрузку страницы: пишем её в задачу */
+      if (state.running) saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: 'open', item: state.item, cfg: cfg, abort: true });
+      else clearTask();
+      log('FH остановка запрошена');
+    }
     else if (action === 'survey') { publishList(); }
   }
 

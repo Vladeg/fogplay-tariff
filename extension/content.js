@@ -2,7 +2,7 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = '4.6.1';
+  const VERSION = '4.6.2';
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 
@@ -700,17 +700,22 @@
     throw new Error('не найден редактор тарифа и времени (form.tariffs, .merchant-list--tariff, кнопка «Добавить время»)');
   }
 
-  /* ── ритм ── */
+  /* ── ритм: интервал между реальными обращениями к сайту, а не «пауза сверх работы» ── */
   let lastActionAt = 0;
   async function gap(label) {
     const lo = Math.max(0, cfg.minGapMs || 0), hi = Math.max(lo, cfg.maxGapMs || lo);
-    let wait = randInt(lo, hi);
-    const since = Date.now() - lastActionAt;
-    if (since > 0 && since < lo) wait = Math.max(0, lo - since + randInt(0, 600));
-    if (label) log('пауза ' + (wait / 1000).toFixed(1) + ' с → ' + label);
-    lastActionAt = Date.now() + wait;
-    await sleep(wait);
+    const target = randInt(lo, hi);
+    let waited = 0;
+    if (lastActionAt) {
+      const since = Date.now() - lastActionAt;
+      waited = Math.max(0, target - since);
+    }
+    const actual = (lastActionAt ? Date.now() - lastActionAt : 0) + waited;
+    if (label) log('пауза ' + (waited / 1000).toFixed(1) + ' с (шаг #' + ++stepNo + ', интервал от прошлого ' + (actual / 1000).toFixed(1) + ' с при норме ' + (lo / 1000) + '–' + (hi / 1000) + ') → ' + label);
+    lastActionAt = Date.now() + waited;
+    await sleep(waited);
   }
+  let stepNo = 0;
 
   /* ── выполнение плана с попытками ── */
   const state = { running: false, abort: false, index: 0, total: 0, name: '', done: 0, skipped: 0, failed: [], plan: [], surveyed: false, reloadExpected: false };
@@ -1319,6 +1324,7 @@
 
     if (task.action === 'run') {
       if (!Array.isArray(task.plan) || !task.plan.length) { log('✗ задача запуска пуста — сбрасываю'); return false; }
+      if (task.phase === 'stop') { log('остановка была запрошена ранее — прогон не продолжаю'); return false; }
       if (task.phase === 'auth') {
         if (authState() === 'none') {
           state.plan = task.plan; state.total = task.total || task.plan.length; state.index = task.index || 0; state.pausedAt = task.pausedAt || Date.now();
@@ -1383,8 +1389,8 @@
     else if (action === 'survey') { runCmd(() => surveyOnly(msg.plan || []), 'сбор состояния'); }
     else if (action === 'stop') {
       state.abort = true;
-      clearTask();
-      log('остановка запрошена');
+      if (state.running) { saveRunStage(state.index, 'stop'); log('остановка запрошена (запомнена: переживёт перезагрузку страницы)'); }
+      else { clearTask(); log('остановка запрошена'); }
       if (state.running) { try { pressEscape(); } catch (e) {} }
     }
     else if (action === 'ping') { publishList(true); }

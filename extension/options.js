@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.6.1';
+  const VERSION = '4.6.2';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -808,9 +808,17 @@
   function renderLogCount() { const c = $('#logcount'); if (c) c.textContent = logLines ? ('строк: ' + logLines) : ''; }
   function renderCounters() { const c = $('#counters'); if (c) c.textContent = ' · событий от кабинета: ' + eventCount + (events ? (' (последнее: ' + events + ')') : ''); }
 
+  function mskStamp(d) {
+    try {
+      return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(d || new Date());
+    } catch (e) {
+      return (d || new Date()).toLocaleTimeString('ru-RU', { hour12: false });
+    }
+  }
+
   function addLog(at, text, cls) {
     const box = $('#log');
-    const stamp = at || new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const stamp = at || mskStamp();
     const line = el('div', '', '<span class="t">' + esc(stamp) + '</span> ' + esc(text));
     if (cls) line.className = cls;
     else if (/✓|готово|сохранено|команда:|получен/.test(text)) line.className = 'ok';
@@ -1033,8 +1041,38 @@
       setTimeout(() => { addLog(lastEventAt === before ? 'ответа от вкладки кабинета нет' : 'ответ от вкладки кабинета получен', lastEventAt === before ? '' : '', lastEventAt === before ? 'err' : 'ok'); }, 6000);
     });
   });
-  $('#stop').addEventListener('click', () => { addLog('', 'запрос: стоп'); cmd({ cmd: 'stop' }); });
+  $('#stop').addEventListener('click', () => {
+    addLog('', 'запрос: стоп (обе площадки)');
+    cmd({ cmd: 'stop' });
+    cmdFh({ cmd: 'stop' }, (ok) => { if (!ok) addLog('', 'foghub: команда стоп не доставлена (вкладка не выбрана или не отвечает)', 'warn'); });
+    running = false; failedNames = failedNames.slice(); renderProgress(); renderStatus();
+  });
   $('#clearlog').addEventListener('click', () => { $('#log').innerHTML = ''; logLines = 0; renderLogCount(); });
+  const copyBtn = $('#copylog');
+  if (copyBtn) copyBtn.addEventListener('click', () => {
+    const text = $$('#log .line').map((l) => l.innerText.replace(/\s+/g, ' ').trim()).join('\n');
+    const all = text || $$('#log div').map((l) => l.innerText.replace(/\s+/g, ' ').trim()).join('\n');
+    if (!all) { addLog('', 'журнал пустой — копировать нечего'); return; }
+    copyText(all, () => addLog('', 'журнал скопирован в буфер обмена (' + logLines + ' строк)'));
+  });
+
+  function copyText(text, cb) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => cb && cb(true)).catch(() => fallbackCopy(text, cb));
+      return;
+    }
+    fallbackCopy(text, cb);
+  }
+  function fallbackCopy(text, cb) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (cb) cb(ok);
+    } catch (e) { if (cb) cb(false); }
+  }
   $('#tab').addEventListener('change', (e) => { tabId = parseInt(e.target.value, 10) || null; addLog('', 'выбрана вкладка ' + tabId); cmd({ cmd: 'ping' }); });
   const fhSel = $('#fhtab');
   if (fhSel) fhSel.addEventListener('change', (e) => { fhTabId = parseInt(e.target.value, 10) || null; addLog('', 'foghub: выбрана вкладка ' + fhTabId); cmdFh({ cmd: 'ping' }); });
