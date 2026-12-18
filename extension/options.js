@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.5.0';
+  const VERSION = '4.6.0';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -882,95 +882,92 @@
 
   function sendSettings() { cmd({ cmd: 'cfg', cfg: settings }); cmdFh({ cmd: 'cfg', cfg: settings }); }
 
-  /* ── Telegram: ключ и чат хранятся зашифрованными (AES-GCM), в журнал и код не попадают ── */
-  const TG_KEY = 'fogplay_tg';
-  const TG_DATA_KEY = 'fogplay_tg_data';
-  const TG_IV_KEY = 'fogplay_tg_iv';
-  const maskSecret = (s) => String(s || '').slice(0, 4) + '…' + String(s || '').slice(-2);
+  /* ── уведомления ntfy: имя топика хранится зашифрованным (AES-GCM), в код и git не попадает ── */
+  const NT_KEY = 'fogplay_nt_key';
+  const NT_DATA_KEY = 'fogplay_nt_data';
+  const NT_IV_KEY = 'fogplay_nt_iv';
 
   function bufToB64(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
   function b64ToBuf(b64) { const s = atob(b64); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
 
-  function tgCryptoKey(cb) {
-    chrome.storage.local.get([TG_KEY], (o) => {
-      if (o[TG_KEY]) {
-        crypto.subtle.importKey('raw', b64ToBuf(o[TG_KEY]), 'AES-GCM', false, ['encrypt', 'decrypt']).then((k) => cb(k)).catch(() => cb(null));
+  function ntCryptoKey(cb) {
+    chrome.storage.local.get([NT_KEY], (o) => {
+      if (o[NT_KEY]) {
+        crypto.subtle.importKey('raw', b64ToBuf(o[NT_KEY]), 'AES-GCM', false, ['encrypt', 'decrypt']).then((k) => cb(k)).catch(() => cb(null));
         return;
       }
       const secret = new Uint8Array(32);
       crypto.getRandomValues(secret);
-      chrome.storage.local.set({ [TG_KEY]: bufToB64(secret), [TG_KEY + '_madeAt']: Date.now() }, () => {
+      chrome.storage.local.set({ [NT_KEY]: bufToB64(secret) }, () => {
         crypto.subtle.importKey('raw', secret, 'AES-GCM', false, ['encrypt', 'decrypt']).then((k) => cb(k)).catch(() => cb(null));
       });
     });
   }
 
-  function tgLoad(cb) {
-    chrome.storage.local.get([TG_DATA_KEY, TG_IV_KEY], (o) => {
-      if (!o[TG_DATA_KEY] || !o[TG_IV_KEY]) { cb(null); return; }
-      tgCryptoKey((key) => {
+  function ntLoad(cb) {
+    chrome.storage.local.get([NT_DATA_KEY, NT_IV_KEY], (o) => {
+      if (!o[NT_DATA_KEY] || !o[NT_IV_KEY]) { cb(null); return; }
+      ntCryptoKey((key) => {
         if (!key) { cb(null); return; }
-        crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(o[TG_IV_KEY]) }, key, b64ToBuf(o[TG_DATA_KEY]))
-          .then((plain) => { let s = null; try { s = JSON.parse(new TextDecoder().decode(plain)); } catch (e) { s = null; } cb(s); })
+        crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(o[NT_IV_KEY]) }, key, b64ToBuf(o[NT_DATA_KEY]))
+          .then((plain) => { let s = null; try { s = JSON.parse(new TextDecoder().decode(plain)); } catch (e) { s = null; } cb(s && s.topic ? s : null); })
           .catch(() => cb(null));
       });
     });
   }
 
-  function tgSave(token, chatId, cb) {
-    if (!token || !chatId) { addLog('', 'Telegram: нужен и ключ бота, и идентификатор чата', 'err'); if (cb) cb(false); return; }
-    tgCryptoKey((key) => {
-      if (!key) { addLog('', 'Telegram: не удалось подготовить шифрование', 'err'); if (cb) cb(false); return; }
+  function ntTopicOk(t) { return /^[a-z0-9_-]{4,40}$/.test(String(t || '')); }
+
+  function ntSave(topic, cb) {
+    const t = norm2(topic).toLowerCase();
+    if (!ntTopicOk(t)) { addLog('', 'ntfy: имя топика нужно 4–40 символов: латиница, цифры, дефис или подчёркивание', 'err'); if (cb) cb(false); return; }
+    ntCryptoKey((key) => {
+      if (!key) { addLog('', 'ntfy: не удалось подготовить шифрование', 'err'); if (cb) cb(false); return; }
       const iv = new Uint8Array(12);
       crypto.getRandomValues(iv);
-      const data = new TextEncoder().encode(JSON.stringify({ token: token, chatId: chatId }));
-      crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, data).then((cipher) => {
-        chrome.storage.local.set({ [TG_DATA_KEY]: bufToB64(cipher), [TG_IV_KEY]: bufToB64(iv), [TG_DATA_KEY + '_at']: Date.now() }, () => {
-          addLog('', 'Telegram: сохранено (ключ ' + maskSecret(token) + ', чат ' + chatId + '), уведомление — только об отсутствии входа', 'ok');
-          $('#tgtoken').value = '';
-          renderTgState({ token: token, chatId: chatId });
+      crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, new TextEncoder().encode(JSON.stringify({ topic: t }))).then((cipher) => {
+        chrome.storage.local.set({ [NT_DATA_KEY]: bufToB64(cipher), [NT_IV_KEY]: bufToB64(iv) }, () => {
+          addLog('', 'ntfy: сохранено (топик ' + t + '), уведомление — только об отсутствии входа', 'ok');
+          $('#ntopic').value = t;
+          renderTgState({ topic: t });
           if (cb) cb(true);
         });
-      }).catch((e) => { addLog('', 'Telegram: шифрование не удалось: ' + (e && e.message || e), 'err'); if (cb) cb(false); });
+      }).catch((e) => { addLog('', 'ntfy: шифрование не удалось: ' + (e && e.message || e), 'err'); if (cb) cb(false); });
     });
+  }
+
+  function ntDelete() {
+    chrome.storage.local.remove([NT_DATA_KEY, NT_IV_KEY], () => {
+      addLog('', 'ntfy: настройки удалены из хранилища расширения');
+      renderTgState(null);
+    });
+  }
+
+  function ntSend(title, text, cb) {
+    ntLoad((s) => {
+      if (!s || !s.topic) { addLog('', 'ntfy: топик не настроен — впишите имя и нажмите «сохранить»', 'err'); if (cb) cb(false); return; }
+      fetch('https://ntfy.sh/' + encodeURIComponent(s.topic), {
+        method: 'POST',
+        headers: { title: title, priority: 'high', tags: 'warning' },
+        body: text,
+      }).then((r) => {
+        if (r.ok) { addLog('', 'ntfy: уведомление отправлено', 'ok'); if (cb) cb(true); return; }
+        addLog('', 'ntfy: не отправлено — ответ ' + r.status + '. Проверьте, что этот топик подписан в приложении', 'err');
+        if (cb) cb(false);
+      }).catch((e) => { addLog('', 'ntfy: отправка не удалась: ' + (e && e.message || e), 'err'); if (cb) cb(false); });
+    });
+  }
+
+  function ntGenerate() {
+    const rnd = new Uint8Array(4);
+    crypto.getRandomValues(rnd);
+    return 'vp-' + Array.from(rnd).map((b) => (b % 36).toString(36)).join('') + '-' + Math.random().toString(36).slice(2, 6);
   }
 
   function renderTgState(s) {
     const box = $('#tgstate');
     if (!box) return;
-    box.textContent = s ? ('настроено: чат ' + s.chatId + ', ключ ' + maskSecret(s.token)) : 'не настроено';
-  }
-
-  function tgDelete() {
-    chrome.storage.local.remove([TG_DATA_KEY, TG_IV_KEY, TG_DATA_KEY + '_at'], () => {
-      addLog('', 'Telegram: настройки удалены из хранилища расширения');
-      renderTgState(null);
-    });
-  }
-
-  function tgSend(text, cb) {
-    tgLoad((s) => {
-      if (!s || !s.token || !s.chatId) { addLog('', 'Telegram: не настроен — сохраните ключ бота и чат', 'err'); if (cb) cb(false); return; }
-      fetch('https://api.telegram.org/bot' + encodeURIComponent(s.token) + '/sendMessage', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ chat_id: s.chatId, text: text, disable_web_page_preview: true }),
-      }).then((r) => r.json()).then((j) => {
-        if (j && j.ok) { addLog('', 'Telegram: доставлено', 'ok'); if (cb) cb(true); return; }
-        addLog('', 'Telegram: не доставлено — ' + ((j && j.description) || 'неизвестная ошибка') + '. Проверьте ключ бота и напишите боту любое сообщение', 'err');
-        if (cb) cb(false);
-      }).catch((e) => { addLog('', 'Telegram: ошибка отправки: ' + (e && e.message || e), 'err'); if (cb) cb(false); });
-    });
-  }
-
-  function tgFindChat(token, cb) {
-    if (!token) { cb(null); return; }
-    fetch('https://api.telegram.org/bot' + encodeURIComponent(token) + '/getUpdates?limit=1')
-      .then((r) => r.json())
-      .then((j) => {
-        const m = j && j.result && j.result[0] && (j.result[0].message || j.result[0].channel_post);
-        cb(m ? String((m.chat && m.chat.id) || '') : '');
-      })
-      .catch(() => cb(null));
+    box.textContent = s ? ('настроено: топик ' + s.topic) : 'не настроено';
   }
 
   /* ── хранилище ── */
@@ -992,7 +989,7 @@
       $('#attempts').value = settings.attempts;
       renderStatus(); renderList(); renderOrphans(); renderRetry(); renderPills(); renderProgress(); renderSched();
       const v = $('#ver'); if (v) v.textContent = VERSION;
-      tgLoad((s) => renderTgState(s));
+      ntLoad((s) => renderTgState(s));
       refreshTabs(() => {
         addLog('', 'загрузка (из сохранённого): расширение ' + VERSION + ' · планов ' + Object.keys(plans).filter((n) => (plans[n] || []).length).length + ', компов ' + computers.length + ', тарифов ' + tariffs.length + ', вкладка ' + (tabId || '—'));
         if (tabId) cmd({ cmd: 'ping' });
@@ -1049,23 +1046,14 @@
     });
   });
 
-  const tgSaveBtn = $('#tgsave');
-  if (tgSaveBtn) tgSaveBtn.addEventListener('click', () => {
-    const token = norm2($('#tgtoken').value);
-    const chat = norm2($('#tgchat').value);
-    if (!token) { addLog('', 'Telegram: вставьте ключ бота (вид: 123456:AA...)', 'err'); return; }
-    if (chat) { tgSave(token, chat); return; }
-    addLog('', 'Telegram: идентификатор чата ищу по последнему сообщению боту…');
-    tgFindChat(token, (found) => {
-      if (!found) { addLog('', 'Telegram: чат не найден — напишите боту любое сообщение и сохраните снова, либо впишите ID вручную', 'err'); return; }
-      $('#tgchat').value = found;
-      tgSave(token, found);
-    });
-  });
-  const tgTestBtn = $('#tgtest');
-  if (tgTestBtn) tgTestBtn.addEventListener('click', () => tgSend('FogPlay: пробное уведомление. Дальше я пишу только когда нет входа в кабинет fogplay или foghub.'));
-  const tgDelBtn = $('#tgdel');
-  if (tgDelBtn) tgDelBtn.addEventListener('click', tgDelete);
+  const nSaveBtn = $('#nsave');
+  if (nSaveBtn) nSaveBtn.addEventListener('click', () => ntSave($('#ntopic').value));
+  const nGenBtn = $('#ngen');
+  if (nGenBtn) nGenBtn.addEventListener('click', () => { const t = ntGenerate(); $('#ntopic').value = t; addLog('', 'ntfy: предложен топик ' + t + ' — в приложении ntfy подпишитесь на него, затем сохраните здесь'); });
+  const nTestBtn = $('#ntest');
+  if (nTestBtn) nTestBtn.addEventListener('click', () => ntSend('FogPlay: пробное уведомление', 'Дальше я пишу только когда нет входа в кабинет fogplay или foghub.'));
+  const nDelBtn = $('#ndel');
+  if (nDelBtn) nDelBtn.addEventListener('click', ntDelete);
   $('#gapmin').addEventListener('change', (e) => { settings.minGapMs = clamp(parseInt(e.target.value, 10), 0, 60000); saveSettings(); sendSettings(); });
   $('#gapmax').addEventListener('change', (e) => { settings.maxGapMs = clamp(parseInt(e.target.value, 10), 0, 120000); saveSettings(); sendSettings(); });
   $('#attempts').addEventListener('change', (e) => { settings.attempts = clamp(parseInt(e.target.value, 10), 1, 5); saveSettings(); sendSettings(); renderPills(); });

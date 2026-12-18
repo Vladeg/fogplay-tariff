@@ -9,11 +9,7 @@
 const PLANS_KEY = 'fogplay_plans';
 const SETTINGS_KEY = 'fogplay_settings';
 const STATE_KEY = 'fogplay_state';
-const TG_KEY = 'fogplay_tg';
-const TG_IV_KEY = 'fogplay_tg_iv';
-const TG_DATA_KEY = 'fogplay_tg_data';
-const TG_API = 'https://api.telegram.org';
-const TG_MIN_INTERVAL_MS = 10 * 60000;   /* не чаще одного сообщения на площадку в 10 мин */
+const NT_MIN_INTERVAL_MS = 10 * 60000;   /* не чаще одного сообщения на площадку в 10 мин */
 const ALARM = 'fpt_due';
 const MSK = 'Europe/Moscow';
 const SITE = 'https://fogplay.mts.ru/*';
@@ -25,38 +21,37 @@ const SKIP_AHEAD_MIN = 60;     /* до следующей смены остал�
 
 let lastWarn = 0;
 let lastSched = '';
-const lastTgAt = { mts: 0, fh: 0 };
+const lastNtAt = { mts: 0, fh: 0 };
 
-/* ── уведомления в Telegram (ключ и чат хранятся зашифрованными, в код и git не попадают) ── */
+/* ── уведомления ntfy (имя топика хранится зашифрованным; заголовок сообщения — NT_TITLE) ── */
+const NT_KEY = 'fogplay_nt_key';
+const NT_DATA_KEY = 'fogplay_nt_data';
+const NT_IV_KEY = 'fogplay_nt_iv';
+const NT_TITLE = 'Fogplay tarif changer';
+
 function b64ToBuf(b64) {
   const s = atob(b64);
   const u = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
   return u;
 }
-function bufToB64(buf) {
-  const u = new Uint8Array(buf);
-  let s = '';
-  for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
-  return btoa(s);
-}
-function tgKey(cb) {
-  chrome.storage.local.get([TG_KEY], (o) => {
-    const secret = o[TG_KEY];
+function ntKey(cb) {
+  chrome.storage.local.get([NT_KEY], (o) => {
+    const secret = o[NT_KEY];
     if (!secret) { cb(null); return; }
     crypto.subtle.importKey('raw', b64ToBuf(secret), 'AES-GCM', false, ['decrypt']).then((k) => cb(k)).catch(() => cb(null));
   });
 }
-function loadTg(cb) {
-  chrome.storage.local.get([TG_DATA_KEY, TG_IV_KEY], (o) => {
-    if (!o[TG_DATA_KEY] || !o[TG_IV_KEY]) { cb(null); return; }
-    tgKey((key) => {
+function loadNt(cb) {
+  chrome.storage.local.get([NT_DATA_KEY, NT_IV_KEY], (o) => {
+    if (!o[NT_DATA_KEY] || !o[NT_IV_KEY]) { cb(null); return; }
+    ntKey((key) => {
       if (!key) { cb(null); return; }
-      crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(o[TG_IV_KEY]) }, key, b64ToBuf(o[TG_DATA_KEY]))
+      crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(o[NT_IV_KEY]) }, key, b64ToBuf(o[NT_DATA_KEY]))
         .then((plain) => {
           let s = null;
           try { s = JSON.parse(new TextDecoder().decode(plain)); } catch (e) { s = null; }
-          cb(s && s.token && s.chatId ? s : null);
+          cb(s && s.topic ? s : null);
         })
         .catch(() => cb(null));
     });
@@ -64,16 +59,18 @@ function loadTg(cb) {
 }
 function notifySite(site, text) {
   const now = Date.now();
-  if (now - (lastTgAt[site] || 0) < TG_MIN_INTERVAL_MS) return;
-  lastTgAt[site] = now;
-  loadTg((tg) => {
-    if (!tg) { say('нет настройки Telegram — уведомление не отправлено'); return; }
-    const url = TG_API + '/bot' + tg.token + '/sendMessage';
-    fetch(url, {
+  if (now - (lastNtAt[site] || 0) < NT_MIN_INTERVAL_MS) return;
+  lastNtAt[site] = now;
+  loadNt((nt) => {
+    if (!nt) { say('нет настройки ntfy — уведомление не отправлено'); return; }
+    fetch('https://ntfy.sh/' + encodeURIComponent(nt.topic), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ chat_id: tg.chatId, text: text, disable_web_page_preview: true }),
-    }).then((r) => { if (!r.ok) say('Telegram: ответ ' + r.status); }).catch((e) => say('Telegram: не отправлено (' + (e && e.message || e) + ')'));
+      headers: { title: NT_TITLE, priority: 'high', tags: 'warning' },
+      body: text,
+    }).then((r) => {
+      if (r.ok) say('ntfy: уведомление отправлено');
+      else say('ntfy: не отправлено — ответ ' + r.status + ' (проверьте, что топик подписан в приложении)');
+    }).catch((e) => say('ntfy: не отправлено — ' + (e && e.message || e) + ' (сеть до ntfy.sh не проходит?)'));
   });
 }
 
