@@ -2,7 +2,7 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = '4.6.2';
+  const VERSION = '4.7.0';
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 

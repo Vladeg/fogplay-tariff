@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.6.2';
+  const VERSION = '4.7.0';
   const ALIVE_MS = 130000; /* вкладка кабинета сама оживает раз в минуту: считаем её живой, если молчит меньше 130 с */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -38,6 +38,7 @@
   let tabId = null;
   let tabs = [];
   let running = false;
+  let lastRunNames = null;
   let failedNames = [];
   let heartbeatAt = 0;
 
@@ -195,6 +196,7 @@
       if (Array.isArray(d.failed)) failedNames = d.failed.slice();
       renderRetry(); renderStatus(); renderProgress();
       cmd({ cmd: 'collect' });
+      if (lastRunNames && lastRunNames.length) { const names = lastRunNames; lastRunNames = null; addLog('', 'fogplay завершил — перехожу к foghub'); runFh(names); }
       chrome.runtime.sendMessage({ t: 'sched' }, (r) => {
         if (chrome.runtime.lastError || !r) return;
         if (r.next) addLog('', 'ждем следующую смену: ' + r.next.name + ' → в ' + r.next.at + ' (через ' + r.next.inMin + ' мин)', 'ok');
@@ -854,7 +856,10 @@
     renderProgress();
     sendSettings();
     cmd({ cmd: 'run', plan: clean }, (ok) => { if (!ok) addLog('', 'команда запуска не дошла до вкладки кабинета', 'err'); });
-    runFh(clean.map((p) => p.name));
+    lastRunNames = clean.map((p) => p.name);
+    /* foghub стартует ПОСЛЕ того, как fogplay закончит (см. обработчик 'done'):
+       одновременно две площадки ломают логику пауз и проверок */
+    if (lastRunNames.length) addLog('', 'foghub: будет запущен после завершения fogplay');
   }
 
   /* foghub: по той же строке плана, но цена = тариф × 1,25 */

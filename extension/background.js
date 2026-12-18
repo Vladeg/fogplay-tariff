@@ -11,6 +11,9 @@ const SETTINGS_KEY = 'fogplay_settings';
 const STATE_KEY = 'fogplay_state';
 const NT_MIN_INTERVAL_MS = 10 * 60000;   /* не чаще одного сообщения на площадку в 10 мин */
 const ALARM = 'fpt_due';
+const FH_AFTER = 'fpt_fh_after';   /* страховка: если fogplay не сообщил о завершении */
+const FH_AFTER_MS = 6 * 60000;
+let pendingFh = null;             /* прогон foghub, ожидающий окончания fogplay */
 const MSK = 'Europe/Moscow';
 const SITE = 'https://fogplay.mts.ru/*';
 const FH_SITE = 'https://foghub.ru/*';
@@ -160,6 +163,7 @@ function start(atClock, due) {
     const tab = tabs && tabs[0];
     if (!tab || tab.id === undefined) {
       if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не открыта — переключение ' + atClock + ' пропущено'); }
+      startFh(atClock, due, runCfg);   /* fogplay некуда отправить — foghub идёт сразу */
       return;
     }
     const ids = new Map(((due.state && due.state.computers) || []).map((c) => [String(c.name).toUpperCase(), c.id || '']));
@@ -173,13 +177,25 @@ function start(atClock, due) {
     chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
       if (chrome.runtime.lastError || !res || !res.ok) {
         if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
+        startFh(atClock, due, runCfg);
         return;
       }
-      say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', '));
+      say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', ') + ' · foghub пойдёт после завершения');
+      /* обе площадки одновременно ломают ритм и сверку: foghub стартует после отчёта fogplay */
+      pendingFh = { atClock: atClock, due: due, runCfg: runCfg };
+      chrome.alarms.create(FH_AFTER, { when: Date.now() + FH_AFTER_MS });
     });
   });
-  startFh(atClock, due, runCfg);
   });
+}
+
+function flushPendingFh(why) {
+  if (!pendingFh) return;
+  const p = pendingFh;
+  pendingFh = null;
+  try { chrome.alarms.clear(FH_AFTER); } catch (e) {}
+  say('foghub: старт после fogplay (' + (why || 'готово') + ')');
+  startFh(p.atClock, p.due, p.runCfg);
 }
 
 /* foghub: та же граница, но цена = тариф с поправкой сервиса.
@@ -263,7 +279,9 @@ chrome.action.onClicked.addListener(() => { chrome.runtime.openOptionsPage(); })
 chrome.runtime.onInstalled.addListener(() => { catchUp('установка расширения'); schedule('установка расширения'); });
 chrome.runtime.onStartup.addListener(() => { catchUp('запуск Chrome'); schedule('запуск Chrome'); });
 chrome.alarms.onAlarm.addListener((a) => {
-  if (!a || a.name !== ALARM) return;
+  if (!a) return;
+  if (a.name === FH_AFTER) { flushPendingFh('страховочный таймер'); return; }
+  if (a.name !== ALARM) return;
   const now = new Date();
   load((plans, settings, state) => {
     const due = dueNow(plans, now);
@@ -277,6 +295,7 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.t === 'evt' && msg.detail && msg.detail.t === 'done') { flushPendingFh('fogplay отчитался'); }
   if (msg && msg.t === 'evt' && msg.detail && (msg.detail.t === 'authLost' || msg.detail.t === 'authRestored')) {
     const d = msg.detail;
     const site = d.site === 'fh' ? 'foghub' : 'fogplay';
