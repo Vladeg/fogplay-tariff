@@ -1568,6 +1568,21 @@
     /* в простое ничего не собираем: список читаем только по явной команде (проверка или прогон).
        Часы сверяем один раз при загрузке страницы; периодических опросов сайта нет. */
   }
+  /* после обновления расширения скрипт на вкладке становится «сиротой» и вкладка
+     перестаёт отвечать («Receiving end does not exist»). Ловим признак и
+     перезагружаем вкладку сами — задача прогона при этом переживёт перезагрузку */
+  function ctxReload() {
+    try {
+      const last = parseInt(sessionStorage.getItem('fpt_ctx_reload') || '0', 10);
+      if (Date.now() - last < 60000) return;
+      sessionStorage.setItem('fpt_ctx_reload', String(Date.now()));
+    } catch (e) {}
+    location.reload();
+  }
+  setInterval(() => {
+    try { chrome.runtime.sendMessage({ t: 'fptProbe' }); } catch (e) { ctxReload(); }
+  }, 10000);
+
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
   setTimeout(boot, 1200);
 })();

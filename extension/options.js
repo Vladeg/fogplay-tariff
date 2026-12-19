@@ -1223,6 +1223,28 @@
       chrome.runtime.sendMessage({ t: 'evt', detail: { t: 'stalled', site: 'mts', at: mskStamp() } });
     }
   }, 5000);
+  /* после обновления расширения уже открытая страница становится «сиротой»:
+     её runtime перестаёт получать сообщения, и журнал замирает, хотя кнопка
+     копирования (чистый DOM) продолжает работать. Ловим признак и перезагружаем
+     страницу сами — журнал при этом восстановится из хранилища */
+  function ctxReload() {
+    try {
+      const last = parseInt(sessionStorage.getItem('fpt_ctx_reload') || '0', 10);
+      if (Date.now() - last < 60000) return;   /* не чаще одного раза в минуту */
+      sessionStorage.setItem('fpt_ctx_reload', String(Date.now()));
+    } catch (e) {}
+    location.reload();
+  }
+  function ctxProbe() {
+    try {
+      chrome.storage.local.get(['fogplay_settings'], () => {
+        const e = chrome.runtime.lastError;
+        if (e && /invalidat|disconnect/i.test(String(e.message || e))) ctxReload();
+      });
+    } catch (e) { ctxReload(); }
+  }
+  setInterval(ctxProbe, 5000);
+
   window.addEventListener('beforeunload', commitAll);
   logRestore(() => boot());
 })();

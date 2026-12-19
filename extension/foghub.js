@@ -563,6 +563,20 @@
       log('✗ ошибка страницы foghub: ' + (e.message || e.type), 'err');
     } catch (x) {}
   });
+  /* после обновления расширения скрипт на вкладке становится «сиротой» и вкладка
+     перестаёт отвечать. Ловим признак и перезагружаем вкладку сами */
+  function ctxReload() {
+    try {
+      const last = parseInt(sessionStorage.getItem('fptfh_ctx_reload') || '0', 10);
+      if (Date.now() - last < 60000) return;
+      sessionStorage.setItem('fptfh_ctx_reload', String(Date.now()));
+    } catch (e) {}
+    location.reload();
+  }
+  setInterval(() => {
+    try { chrome.runtime.sendMessage({ t: 'fptProbe' }); } catch (e) { ctxReload(); }
+  }, 10000);
+
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание foghub: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
   setTimeout(boot, 1200);
 })();
