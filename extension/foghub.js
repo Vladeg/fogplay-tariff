@@ -4,7 +4,8 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '4.9.0';
+  let VERSION = '4.9.0';
+  try { if (chrome.runtime && chrome.runtime.getManifest) VERSION = chrome.runtime.getManifest().version || VERSION; } catch (e) {}
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 

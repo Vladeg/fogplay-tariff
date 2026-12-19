@@ -3,7 +3,8 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '4.9.0';
+  let VERSION = '4.9.0';
+  try { if (chrome.runtime && chrome.runtime.getManifest) VERSION = chrome.runtime.getManifest().version || VERSION; } catch (e) {}
   const ALIVE_MS = 12 * 3600000; /* периодических опросов нет: считаем мост живым с последнего ответа, проверку делает фон перед сменой */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -72,7 +73,7 @@
     const withSeq = Object.assign({ __seq: Date.now() + '-o' + Math.floor(Math.random() * 1e6) }, payload);
     chrome.tabs.sendMessage(tabId, { t: 'cmd', ...withSeq }, (resp) => {
       if (chrome.runtime.lastError) {
-        addLog('', 'вкладка ' + tabId + ' не отвечает: ' + chrome.runtime.lastError.message, 'err');
+        addLog('', 'вкладка ' + tabId + ' не отвечает: ' + chrome.runtime.lastError.message + ' — если расширение только что обновлено, перезагрузите вкладку (Ctrl+Shift+R)', 'err');
         setStatus(false);
         tabId = null;
         refreshTabs();
@@ -113,7 +114,7 @@
     const withSeq = Object.assign({ __seq: Date.now() + '-of' + Math.floor(Math.random() * 1e6) }, payload);
     chrome.tabs.sendMessage(fhTabId, { t: 'cmd', ...withSeq }, (resp) => {
       if (chrome.runtime.lastError) {
-        addLog('', 'foghub: вкладка ' + fhTabId + ' не отвечает: ' + chrome.runtime.lastError.message, 'err');
+        addLog('', 'foghub: вкладка ' + fhTabId + ' не отвечает: ' + chrome.runtime.lastError.message + ' — если расширение только что обновлено, перезагрузите вкладку foghub (Ctrl+Shift+R)', 'err');
         fhConnected = false; fhTabId = null; refreshFhTabs();
         if (cb) cb(false);
         return;

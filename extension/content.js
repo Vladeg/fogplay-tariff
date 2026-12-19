@@ -2,7 +2,8 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '4.9.0';
+  let VERSION = '4.9.0';
+  try { if (chrome.runtime && chrome.runtime.getManifest) VERSION = chrome.runtime.getManifest().version || VERSION; } catch (e) {}
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 
@@ -1464,6 +1465,14 @@
     }
   }
 
+  /* IS_TOP объявляется ВЫШЕ takePendingCmd: handleCmd читает его, а takePendingCmd
+     может вызвать handleCmd немедленно — ниже объявления была бы зона мёртвого
+     объявления (ReferenceError), и весь скрипт умирал на пустом месте */
+  const IS_TOP = (function () {
+    try { return window.self === window.top; } catch (e) { return false; }
+  })();
+  const FRAME_LABEL = IS_TOP ? 'верхний фрейм' : ('фрейм ' + (location.href || 'непрозрачный origin'));
+
   /* если команда была выставлена в атрибут до регистрации наблюдателя — не теряем её */
   function takePendingCmd() {
     try {
@@ -1494,11 +1503,6 @@
       log('✗ ошибка страницы/скрипта: ' + (e.message || e.type), 'err');
     } catch (x) {}
   });
-
-  const IS_TOP = (function () {
-    try { return window.self === window.top; } catch (e) { return false; }
-  })();
-  const FRAME_LABEL = IS_TOP ? 'верхний фрейм' : ('фрейм ' + (location.href || 'непрозрачный origin'));
 
   function siteOrigin() {
     if (location.origin && location.origin !== 'null') return location.origin;
