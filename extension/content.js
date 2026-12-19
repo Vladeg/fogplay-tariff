@@ -164,20 +164,44 @@
     }
   }
 
-  async function syncClock() {
+  /* сверка часов: раньше каждый заход на страницу тянул ВЕСЬ список компов
+     (GET + no-store) ради заголовка Date. Теперь: HEAD вместо GET (тело не качается)
+     и не чаще раза в 10 минут — смещение часов за это время на минутах не заметно,
+     а сайт при частых заходах может заблокировать доступ */
+  const CLOCK_KEY = 'fpt_clock';
+  const CLOCK_TTL_MS = 600000;
+  async function fetchServerTime(path) {
+    for (const method of ['HEAD', 'GET']) {
+      try {
+        const res = await fetch(siteOrigin() + path, { method: method, credentials: 'include', cache: 'no-store' });
+        const hd = res.headers && res.headers.get('date');
+        if (hd) { const t = Date.parse(hd); if (!isNaN(t)) return t; }
+      } catch (e) {}
+    }
+    return null;
+  }
+  async function syncClock(force) {
     const localNow = Date.now();
+    try {
+      const cached = JSON.parse(sessionStorage.getItem(CLOCK_KEY) || 'null');
+      if (cached && !force && Date.now() - (cached.syncedAt || 0) < CLOCK_TTL_MS) {
+        clock.offsetMs = Number(cached.offsetMs) || 0;
+        clock.source = cached.source || 'кэш';
+        clock.syncedAt = cached.syncedAt;
+        post({ t: 'clock', text: mskFmt(new Date(), true), source: clock.source, offsetMin: Math.round(clock.offsetMs / 60000) });
+        return clock;
+      }
+    } catch (e) {}
     let real = null;
     for (const path of ['/merchant/computers/', '/']) {
-      try {
-        const res = await fetch(siteOrigin() + path, { method: 'GET', credentials: 'include', cache: 'no-store' });
-        const hd = res.headers && res.headers.get('date');
-        if (hd) { const t = Date.parse(hd); if (!isNaN(t)) { real = t; break; } }
-      } catch (e) {}
+      real = await fetchServerTime(path);
+      if (real !== null) break;
     }
     if (real !== null) {
       clock.offsetMs = real - localNow;
       clock.source = 'сервер ' + location.hostname;
       clock.syncedAt = Date.now();
+      try { sessionStorage.setItem(CLOCK_KEY, JSON.stringify({ offsetMs: clock.offsetMs, source: clock.source, syncedAt: clock.syncedAt })); } catch (e) {}
     } else {
       clock.offsetMs = 0;
       clock.source = 'локальные часы (сайт время не сообщил)';
