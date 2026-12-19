@@ -210,8 +210,37 @@ function schedule(reason) {
   });
 }
 
-/* лёгкая проверка «сайт вообще доступен с этого компьютера»: HEAD без тела.
-   Нужна, чтобы отличать «сайт заблокировал доступ» от «сломалась вкладка» */
+/* реакция на «вкладка молчит»: сначала принудительная перезагрузка страницы ЛК
+   и перепроверка через минуту; пуш — только если вкладка и после этого молчит */
+function stallResponse(site) {
+  const w = bgState.watch && bgState.watch[site];
+  if (!w || !w.active) return;
+  if (Date.now() - (w.lastStrikeAt || 0) < 45000) return;   /* дубли от двух источников гасим */
+  w.lastStrikeAt = Date.now();
+  w.strikes = (w.strikes || 0) + 1;
+  const name = site === 'fh' ? 'foghub' : 'fogplay';
+  if (w.strikes === 1) {
+    say('⨯ ' + name + ': вкладка молчит ' + Math.round(STALL_MS / 1000) + ' с — перезагружаю страницу ЛК и перепроверяю через минуту');
+    chrome.tabs.query({ url: site === 'fh' ? FH_SITE : SITE }, (tabs) => {
+      try { if (tabs && tabs[0] && tabs[0].id !== undefined) chrome.tabs.reload(tabs[0].id); } catch (e) {}
+    });
+    persistBg();
+    return;
+  }
+  w.notified = true;
+  persistBg();
+  say('⨯ ' + name + ': вкладка не ожила после принудительного обновления страницы — прогон, вероятно, стоит');
+  notifySite(site, '⨯ ' + name + ': вкладка перестала отвечать и не ожила после принудительного обновления страницы. Открой вкладку руками и проверь страницу.');
+}
+
+/* в конце работы сообщаем, сколько осталось до следующей смены тарифов */
+function announceNext() {
+  load((plans) => {
+    const n = nextDue(plans, new Date());
+    if (n) say('до следующей смены тарифов: ' + n.row.name + ' → ' + (n.row.price || n.row.tariffName) + ' в ' + n.at + ' (через ' + n.inMin + ' мин)');
+    else say('до следующей смены: в плане нет строк с тарифом');
+  });
+}
 function probeSite(url, cb) {
   const t = setTimeout(() => cb(false), 12000);
   say('запрос к сайту: ' + url + ' (проверка доступности перед сменой)');
@@ -482,13 +511,7 @@ chrome.alarms.onAlarm.addListener((a) => {
       if (!e || !e.active) return;
       anyActive = true;
       const last = (bgState.lastAlive || {})[site] || 0;
-      if (last && Date.now() - last > STALL_MS && !e.notified) {
-        e.notified = true;
-        persistBg();
-        const name = site === 'fh' ? 'foghub' : 'fogplay';
-        say('⨯ ' + name + ': вкладка перестала отвечать во время прогона (нет сигнала жизни больше ' + Math.round(STALL_MS / 1000) + ' с)');
-        notifySite(site, '⨯ ' + name + ': вкладка перестала отвечать во время прогона. Откройте вкладку кабинета и проверьте страницу.');
-      }
+      if (last && Date.now() - last > STALL_MS && !e.notified) stallResponse(site);
     });
     if (!anyActive) { try { chrome.alarms.clear(WATCH); } catch (e) {} }
     return;
@@ -516,7 +539,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     bgState.lastAlive[site] = Date.now();
     if (pendingFh && !pendingFh.runKey && d.key) { pendingFh.runKey = String(d.key); }
     const w = bgState.watch && bgState.watch[site];
-    if (w && w.active) w.notified = false;   /* вкладка ожила — счётчик тревоги сбрасываем */
+    if (w && w.active) { w.notified = false; w.strikes = 0; w.lastStrikeAt = 0; }   /* вкладка ожила — счётчики тревоги сбрасываем */
     persistBg();
   }
   if (d.t === 'done') {
@@ -524,13 +547,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     /* «готово» принимаем только если оно от того же прогона, что ждёт foghub */
     if (pendingFh && pendingFh.runKey && d.key && String(d.key) !== pendingFh.runKey) return;
     flushPendingFh('fogplay отчитался');
+    if (!pendingFh) announceNext();
     return;
   }
-  if (d.t === 'fhDone') { watchStop('fh'); return; }
+  if (d.t === 'fhDone') { watchStop('fh'); announceNext(); return; }
   if (d.t === 'stalled') {
-    const site = d.site === 'fh' ? 'foghub' : 'fogplay';
-    say('⨯ ' + site + ': вкладка перестала отвечать во время прогона');
-    notifySite(d.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': вкладка перестала отвечать во время прогона. Откройте вкладку кабинета и проверьте страницу.');
+    stallResponse(d.site === 'fh' ? 'fh' : 'mts');
     return;
   }
   if (d.t === 'authLost' || d.t === 'authRestored') {
