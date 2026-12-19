@@ -88,6 +88,17 @@
 
   let lastActionAt = 0;
   let stepNo = 0;
+  /* ритм переживает перезагрузки страницы: foghub перезагружает её между каждым шагом,
+     без сохранения паузы были бы всегда «первые» и равные нулю */
+  const RHYTHM_KEY = 'fptfh_rhythm';
+  function saveRhythm() { try { sessionStorage.setItem(RHYTHM_KEY, JSON.stringify({ lastActionAt: lastActionAt, stepNo: stepNo })); } catch (e) {} }
+  function loadRhythm() {
+    try {
+      const r = JSON.parse(sessionStorage.getItem(RHYTHM_KEY) || 'null');
+      if (r) { lastActionAt = Number(r.lastActionAt) || 0; stepNo = Number(r.stepNo) || 0; }
+    } catch (e) {}
+  }
+  function resetRhythm() { lastActionAt = 0; stepNo = 0; try { sessionStorage.removeItem(RHYTHM_KEY); } catch (e) {} }
   async function gap(label) {
     const lo = Math.max(0, cfg.minGapMs || 0), hi = Math.max(lo, cfg.maxGapMs || lo);
     const target = randInt(lo, hi);
@@ -96,6 +107,7 @@
     const actual = (lastActionAt ? Date.now() - lastActionAt : 0) + waited;
     if (label) log('пауза ' + (waited / 1000).toFixed(1) + ' с (шаг #' + ++stepNo + ', интервал ' + (actual / 1000).toFixed(1) + ' с при норме ' + (lo / 1000) + '–' + (hi / 1000) + ') → ' + label);
     lastActionAt = Date.now() + waited;
+    saveRhythm();
     await sleep(waited);
   }
 
@@ -421,6 +433,8 @@
     state.key = 'fh' + Date.now();
     state.running = true; state.abort = false;
     state.plan = plan; state.index = 0; state.total = plan.length; state.phase = 'open'; state.item = null;
+    state.openTries = 0; state.openIdx = -1;
+    resetRhythm();
     log('FH старт: ' + plan.length + ' компов · ' + plan.map((p) => p.name + '→' + p.price).join(', ') + ' · по Москве ' + mskFmt(new Date(), true) + ' (' + clock.source + ')');
     state.heartbeat = setInterval(fhBeat, 5000);
     stage();
@@ -437,7 +451,7 @@
     state.phase = task.phase || 'open'; state.item = task.item || null;
     state.openTries = task.openTries || 0;
     state.openIdx = typeof task.openIdx === 'number' ? task.openIdx : -1;
-    stepNo = 0; lastActionAt = 0;
+    loadRhythm();
     log('продолжаю FH запуск (страница перезагрузилась): комп ' + Math.min(state.index + 1, state.total) + ' из ' + state.total + ' · фаза ' + state.phase);
     if (state.heartbeat) clearInterval(state.heartbeat);
     state.heartbeat = setInterval(fhBeat, 5000);

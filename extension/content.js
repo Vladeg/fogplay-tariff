@@ -705,8 +705,20 @@
     throw new Error('не найден редактор тарифа и времени (form.tariffs, .merchant-list--tariff, кнопка «Добавить время»)');
   }
 
-  /* ── ритм: интервал между реальными обращениями к сайту, а не «пауза сверх работы» ── */
+  /* ── ритм: интервал между реальными обращениями к сайту, а не «пауза сверх работы».
+     Переживает перезагрузки страницы: сайт сам перезагружает её после смены тарифа,
+     без сохранения ритма каждый шаг стал бы «первым» и пауза выродилась бы в нули ── */
   let lastActionAt = 0;
+  let stepNo = 0;
+  const RHYTHM_KEY = 'fpt_rhythm';
+  function saveRhythm() { try { sessionStorage.setItem(RHYTHM_KEY, JSON.stringify({ lastActionAt: lastActionAt, stepNo: stepNo })); } catch (e) {} }
+  function loadRhythm() {
+    try {
+      const r = JSON.parse(sessionStorage.getItem(RHYTHM_KEY) || 'null');
+      if (r) { lastActionAt = Number(r.lastActionAt) || 0; stepNo = Number(r.stepNo) || 0; }
+    } catch (e) {}
+  }
+  function resetRhythm() { lastActionAt = 0; stepNo = 0; try { sessionStorage.removeItem(RHYTHM_KEY); } catch (e) {} }
   async function gap(label) {
     const lo = Math.max(0, cfg.minGapMs || 0), hi = Math.max(lo, cfg.maxGapMs || lo);
     const target = randInt(lo, hi);
@@ -718,9 +730,9 @@
     const actual = (lastActionAt ? Date.now() - lastActionAt : 0) + waited;
     if (label) log('пауза ' + (waited / 1000).toFixed(1) + ' с (шаг #' + ++stepNo + ', интервал от прошлого ' + (actual / 1000).toFixed(1) + ' с при норме ' + (lo / 1000) + '–' + (hi / 1000) + ') → ' + label);
     lastActionAt = Date.now() + waited;
+    saveRhythm();
     await sleep(waited);
   }
-  let stepNo = 0;
 
   /* ── выполнение плана с попытками ── */
   const state = { running: false, abort: false, index: 0, total: 0, name: '', done: 0, skipped: 0, failed: [], plan: [], surveyed: false, reloadExpected: false };
@@ -1092,7 +1104,7 @@
     state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false;
     state.wrongTry = 0; state.surveyTries = 0; state.startedAt = Date.now();
     state.pausedAt = 0;
-    stepNo = 0; lastActionAt = 0;
+    resetRhythm();
     const intervalsTotal = plan.reduce((s, p) => s + (p.intervals || []).length, 0);
     log('старт: ' + plan.length + ' компов, ' + intervalsTotal + ' изменений · по Москве ' + mskFmt(new Date(), true) + ' (' + clock.source + ')');
     if (state.heartbeat) clearInterval(state.heartbeat);
@@ -1117,7 +1129,7 @@
     state.wrongTry = task.wrongTry || 0;
     state.surveyTries = task.surveyTries || 0;
     state.startedAt = task.startedAt || task.at || Date.now();
-    stepNo = 0; lastActionAt = 0;
+    loadRhythm();
     if (state.index >= state.plan.length) { log('запуск уже пройден целиком (компов в плане: ' + state.total + ') — дозавершаю'); finishRun(); return true; }
     log('продолжаю запуск, начатый ' + mskFmt(new Date(task.at || Date.now()), true) + ' (' + ageSec + ' с назад): комп ' + (state.index + 1) + ' из ' + state.total + ' · ' + ((state.plan[state.index] || {}).name || ''));
     if (state.heartbeat) clearInterval(state.heartbeat);
