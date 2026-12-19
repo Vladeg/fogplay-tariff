@@ -4,7 +4,13 @@
 
    Будильник ставится ОДИН — ровно на ближайшее начало интервала.
    Никакого опроса раз в минуту нет: если тариф меняется дважды в сутки,
-   worker проснётся дважды в сутки. План изменили — будильник переставляется. */
+   worker проснётся дважды в сутки. План изменили — будильник переставляется.
+
+   Состояние, которое должно пережить смерть MV3 service worker'а (его убивают
+   через ~30 с простоя), хранится в chrome.storage.session и восстанавливается
+   при каждом пробуждении worker'а. */
+
+importScripts('shared.js');   /* FH_FACTOR, TARIFF_MIN, SITE_MIN/MAX, fhPrice — единственный источник */
 
 const PLANS_KEY = 'fogplay_plans';
 const SETTINGS_KEY = 'fogplay_settings';
@@ -13,18 +19,47 @@ const NT_MIN_INTERVAL_MS = 10 * 60000;   /* не чаще одного сооб�
 const ALARM = 'fpt_due';
 const FH_AFTER = 'fpt_fh_after';   /* страховка: если fogplay не сообщил о завершении */
 const FH_AFTER_MS = 6 * 60000;
-let pendingFh = null;             /* прогон foghub, ожидающий окончания fogplay */
+const WATCH = 'fpt_watch';         /* раз в минуту: живы ли вкладки во время прогона */
+const STALL_MS = 90000;            /* вкладка молчит дольше — считаем, что перестала отвечать */
 const MSK = 'Europe/Moscow';
-const SITE = 'https://fogplay.mts.ru/*';
-const FH_SITE = 'https://foghub.ru/*';
-const FH_FACTOR = 1.25;      /* цена на foghub = тариф fogplay с поправкой сервиса */
-const TARIFF_MIN = 28;       /* минимальный тариф платформы */
+const SITE = ['https://fogplay.mts.ru/*', 'https://www.fogplay.mts.ru/*'];
+const FH_SITE = ['https://foghub.ru/*', 'https://www.foghub.ru/*'];
 const LOOKBACK_MIN = 24 * 60;  /* опоздавшую границу ищем за последние сутки */
 const SKIP_AHEAD_MIN = 60;     /* до следующей смены осталось <= часа — позднюю не применяем, ждём ближайшую */
 
 let lastWarn = 0;
 let lastSched = '';
 const lastNtAt = { mts: 0, fh: 0 };
+let pendingFh = null;             /* прогон foghub, ожидающий окончания fogplay */
+
+/* ── состояние, переживающее смерть service worker'а ── */
+const BG_STATE_KEY = 'fpt_bg_state';
+let bgState = { lastAlive: {}, watch: {}, lastCatchUp: 0 };
+let bgStateLoaded = false;
+function loadBgState(cb) {
+  chrome.storage.session.get([BG_STATE_KEY], (o) => {
+    if (!chrome.runtime.lastError && o && o[BG_STATE_KEY]) {
+      const s = o[BG_STATE_KEY] || {};
+      if (typeof s.lastWarn === 'number') lastWarn = s.lastWarn;
+      if (typeof s.lastSched === 'string') lastSched = s.lastSched;
+      if (s.lastNtAt) { lastNtAt.mts = s.lastNtAt.mts || 0; lastNtAt.fh = s.lastNtAt.fh || 0; }
+      if (s.pendingFh) pendingFh = s.pendingFh;
+      if (s.lastAlive) bgState.lastAlive = s.lastAlive;
+      if (s.watch) bgState.watch = s.watch;
+      if (typeof s.lastCatchUp === 'number') bgState.lastCatchUp = s.lastCatchUp;
+    }
+    bgStateLoaded = true;
+    if (cb) cb();
+  });
+}
+function persistBg() {
+  try {
+    chrome.storage.session.set({
+      [BG_STATE_KEY]: { lastWarn: lastWarn, lastSched: lastSched, lastNtAt: { mts: lastNtAt.mts, fh: lastNtAt.fh }, pendingFh: pendingFh, lastAlive: bgState.lastAlive, watch: bgState.watch, lastCatchUp: bgState.lastCatchUp },
+    });
+  } catch (e) {}
+}
+loadBgState();
 
 /* ── уведомления ntfy (имя топика хранится зашифрованным; заголовок сообщения — NT_TITLE) ── */
 const NT_KEY = 'fogplay_nt_key';
@@ -60,35 +95,43 @@ function loadNt(cb) {
     });
   });
 }
-function notifySite(site, text) {
+function notifySite(site, text, noTag) {
   const now = Date.now();
   if (now - (lastNtAt[site] || 0) < NT_MIN_INTERVAL_MS) return;
   lastNtAt[site] = now;
+  persistBg();
   loadNt((nt) => {
     if (!nt) { say('нет настройки ntfy — уведомление не отправлено'); return; }
+    const body = { title: NT_TITLE, message: text, priority: 4 };
+    if (!noTag) body.tags = ['warning'];
     fetch('https://ntfy.sh/' + encodeURIComponent(nt.topic), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       /* текст уведомления — в теле JSON: в HTTP-заголовках кириллица запрещена */
-      body: JSON.stringify({ title: NT_TITLE, message: text, priority: 4, tags: ['warning'] }),
+      body: JSON.stringify(body),
+      /* без таймаута запрос может висеть вечно и блокировать worker */
+      signal: (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(10000) : undefined,
     }).then((r) => {
-      if (r.ok) say('ntfy: уведомление отправлено');
-      else say('ntfy: не отправлено — ответ ' + r.status + ' (проверьте, что топик подписан в приложении)');
-    }).catch((e) => say('ntfy: не отправлено — ' + (e && e.message || e) + ' (сеть до ntfy.sh не проходит?)'));
+      if (r.ok) { say('ntfy: уведомление отправлено'); }
+      else {
+        /* метку сбрасываем: при недоступном ntfy уведомление должно повториться,
+           а не исчезнуть на 10 минут */
+        lastNtAt[site] = 0; persistBg();
+        say('ntfy: не отправлено — ответ ' + r.status + ' (проверьте, что топик подписан в приложении)');
+      }
+    }).catch((e) => {
+      lastNtAt[site] = 0; persistBg();
+      say('ntfy: не отправлено — ' + (e && e.message || e) + ' (сеть до ntfy.sh не проходит?)');
+    });
   });
 }
 
 function pad(x) { x = Number(x); return (x < 10 ? '0' : '') + x; }
 
-/* цена для foghub из тарифа fogplay: округление до целого (37,5 → 38) */
-function fhPrice(tariff) {
-  const t = Number(tariff);
-  if (!isFinite(t) || t <= 0) return 0;
-  return Math.round(t * FH_FACTOR);
-}
+/* fhPrice, FH_FACTOR, TARIFF_MIN — из shared.js (importScripts вверху файла) */
 
 function mskParts(d) {
-  const s = new Intl.DateTimeFormat('en-GB', { timeZone: MSK, hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+  const s = new Intl.DateTimeFormat('en-GB', { timeZone: MSK, hour: '2-digit', minute: '2-digit', hour12: false, hourCycle: 'h23' }).format(d);
   const p = s.split(':').map(Number);
   return { mins: p[0] * 60 + p[1], clock: pad(p[0]) + ':' + pad(p[1]) };
 }
@@ -112,7 +155,16 @@ function say(text) {
 }
 
 function load(cb) {
-  chrome.storage.local.get([PLANS_KEY, SETTINGS_KEY, STATE_KEY], (o) => cb(o[PLANS_KEY] || {}, o[SETTINGS_KEY] || {}, o[STATE_KEY] || {}));
+  chrome.storage.local.get([PLANS_KEY, SETTINGS_KEY, STATE_KEY], (o) => {
+    /* без этой проверки при сбое хранилища колбэк не вызывается вовсе —
+       цепочка будильников рвалась до перезапуска Chrome */
+    if (chrome.runtime.lastError) {
+      say('хранилище не ответило: ' + chrome.runtime.lastError.message + ' — продолжаю с пустыми данными');
+      cb({}, {}, {});
+      return;
+    }
+    cb(o[PLANS_KEY] || {}, o[SETTINGS_KEY] || {}, o[STATE_KEY] || {});
+  });
 }
 
 function rows(plans) {
@@ -150,6 +202,7 @@ function schedule(reason) {
       const sig = n.at + '|' + n.row.name + '|' + (n.row.price || n.row.tariffName);
       if (sig !== lastSched) {
         lastSched = sig;
+        persistBg();
         say('расписание: следующее переключение ' + n.row.name + ' → ' + (n.row.price || n.row.tariffName) + ' в ' + n.at + ' (через ' + n.inMin + ' мин)');
       }
     });
@@ -199,7 +252,7 @@ function start(atClock, due) {
 
 function startMts(atClock, due, runCfg, tab) {
   if (!tab || tab.id === undefined) {
-    if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не открыта — переключение ' + atClock + ' пропущено'); }
+    if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); persistBg(); say('вкладка кабинета не открыта — переключение ' + atClock + ' пропущено'); }
     startFh(atClock, due, runCfg);   /* fogplay некуда отправить — foghub идёт сразу */
     return;
   }
@@ -213,20 +266,44 @@ function startMts(atClock, due, runCfg, tab) {
   });
   chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg, __seq: Date.now() + '-bg' + Math.floor(Math.random() * 1e6) }, (res) => {
     if (chrome.runtime.lastError || !res || !res.ok) {
-      if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
+      if (Date.now() - lastWarn > 600000) { lastWarn = Date.now(); persistBg(); say('вкладка кабинета не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры»'); }
       startFh(atClock, due, runCfg);
       return;
     }
-    say('по расписанию ' + atClock + ': меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', ') + ' · foghub пойдёт после завершения');
-    pendingFh = { atClock: atClock, due: due, runCfg: runCfg };
-    chrome.alarms.create(FH_AFTER, { when: Date.now() + FH_AFTER_MS });
+    say('по расписанию ' + atClock + ': команда запуска доставлена во вкладку — меняю тариф у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + (i.intervals[0].price || i.intervals[0].tariffName)).join(', ') + ' · foghub пойдёт после завершения');
+    pendingFh = { atClock: atClock, due: due, runCfg: runCfg, runKey: '', at: Date.now() };
+    persistBg();
+    /* страховка не может быть короче самого прогона: 45 с на компьютер, но не меньше 6 мин */
+    const guardMs = Math.max(FH_AFTER_MS, 45000 * Math.max(1, items.length));
+    chrome.alarms.create(FH_AFTER, { when: Date.now() + guardMs });
+    watchStart('mts');
   });
+}
+
+/* наблюдение за живостью вкладки во время прогона */
+function watchStart(site) {
+  bgState.watch = bgState.watch || {};
+  bgState.watch[site] = { active: true, notified: false };
+  /* отсчёт молчания начинаем от старта прогона: если ни одного сигнала жизни
+     не пришло и за STALL_MS — это уже тревога, а не «ещё не начался» */
+  bgState.lastAlive = bgState.lastAlive || {};
+  bgState.lastAlive[site] = Date.now();
+  persistBg();
+  try { chrome.alarms.create(WATCH, { periodInMinutes: 1 }); } catch (e) {}
+}
+function watchStop(site) {
+  bgState.watch = bgState.watch || {};
+  if (bgState.watch[site]) { bgState.watch[site].active = false; }
+  const anyActive = Object.keys(bgState.watch).some((k) => bgState.watch[k] && bgState.watch[k].active);
+  if (!anyActive) { try { chrome.alarms.clear(WATCH); } catch (e) {} }
+  persistBg();
 }
 
 function flushPendingFh(why) {
   if (!pendingFh) return;
   const p = pendingFh;
   pendingFh = null;
+  persistBg();
   try { chrome.alarms.clear(FH_AFTER); } catch (e) {}
   say('foghub: старт после fogplay (' + (why || 'готово') + ')');
   startFh(p.atClock, p.due, p.runCfg);
@@ -246,12 +323,12 @@ function startFh(atClock, due, runCfg) {
       const key = String(r.name).toUpperCase();
       let item = items.find((i) => String(i.name).toUpperCase() === key);
       if (!item) { item = { name: r.name, price: price }; items.push(item); }
-      else item.price = price;
     });
     if (!items.length) { say('foghub: менять нечего — ни одна строка не даёт цены'); return; }
     chrome.tabs.sendMessage(tab.id, { t: 'cmd', cmd: 'run', plan: items, cfg: runCfg || {}, __seq: Date.now() + '-fdbg' + Math.floor(Math.random() * 1e6) }, (res) => {
       if (chrome.runtime.lastError || !res || !res.ok) { say('foghub: вкладка не отвечает (' + (tab.url || '') + ') — откройте «Компьютеры» foghub'); return; }
-      say('foghub ' + atClock + ': цена FH у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + i.price).join(', '));
+      say('foghub ' + atClock + ': команда доставки — цена FH у ' + items.length + ' комп(ах) — ' + items.map((i) => i.name + '→' + i.price).join(', '));
+      watchStart('fh');
     });
   });
 }
@@ -310,11 +387,43 @@ function reportSkipped(skipped) {
 }
 
 chrome.action.onClicked.addListener(() => { chrome.runtime.openOptionsPage(); });
-chrome.runtime.onInstalled.addListener(() => { catchUp('установка расширения'); schedule('установка расширения'); });
-chrome.runtime.onStartup.addListener(() => { catchUp('запуск Chrome'); schedule('запуск Chrome'); });
+
+/* onInstalled и onStartup срабатывают вместе при старте Chrome после обновления —
+   без защиты получались двойной догон, двойной preflight и две отправки run */
+function startupOnce(tag) {
+  const go = () => {
+    if (Date.now() - (bgState.lastCatchUp || 0) < 60000) return;
+    bgState.lastCatchUp = Date.now();
+    persistBg();
+    catchUp(tag);
+    schedule(tag);
+  };
+  if (bgStateLoaded) go(); else loadBgState(go);
+}
+chrome.runtime.onInstalled.addListener(() => startupOnce('установка расширения'));
+chrome.runtime.onStartup.addListener(() => startupOnce('запуск Chrome'));
 chrome.alarms.onAlarm.addListener((a) => {
   if (!a) return;
   if (a.name === FH_AFTER) { flushPendingFh('страховочный таймер'); return; }
+  if (a.name === WATCH) {
+    const w = bgState.watch || {};
+    let anyActive = false;
+    ['mts', 'fh'].forEach((site) => {
+      const e = w[site];
+      if (!e || !e.active) return;
+      anyActive = true;
+      const last = (bgState.lastAlive || {})[site] || 0;
+      if (last && Date.now() - last > STALL_MS && !e.notified) {
+        e.notified = true;
+        persistBg();
+        const name = site === 'fh' ? 'foghub' : 'fogplay';
+        say('⨯ ' + name + ': вкладка перестала отвечать во время прогона (нет сигнала жизни больше ' + Math.round(STALL_MS / 1000) + ' с)');
+        notifySite(site, '⨯ ' + name + ': вкладка перестала отвечать во время прогона. Откройте вкладку кабинета и проверьте страницу.');
+      }
+    });
+    if (!anyActive) { try { chrome.alarms.clear(WATCH); } catch (e) {} }
+    return;
+  }
   if (a.name !== ALARM) return;
   const now = new Date();
   load((plans, settings, state) => {
@@ -329,26 +438,44 @@ chrome.storage.onChanged.addListener((ch, area) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg && msg.t === 'evt' && msg.detail && msg.detail.t === 'done') { flushPendingFh('fogplay отчитался'); }
-  if (msg && msg.t === 'evt' && msg.detail && msg.detail.t === 'stalled') {
-    const site = msg.detail.site === 'fh' ? 'foghub' : 'fogplay';
-    say('⨯ ' + site + ': вкладка перестала отвечать во время прогона');
-    notifySite(msg.detail.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': вкладка перестала отвечать во время прогона. Откройте вкладку кабинета и проверьте страницу.');
+  if (!msg || msg.t !== 'evt' || !msg.detail) return;
+  const d = msg.detail;
+  /* сигнал жизни во время прогона: запоминаем время и ключ прогона (для сверки «готово») */
+  if (d.t === 'alive' || d.t === 'fhAlive') {
+    const site = d.t === 'fhAlive' ? 'fh' : 'mts';
+    bgState.lastAlive = bgState.lastAlive || {};
+    bgState.lastAlive[site] = Date.now();
+    if (pendingFh && !pendingFh.runKey && d.key) { pendingFh.runKey = String(d.key); }
+    const w = bgState.watch && bgState.watch[site];
+    if (w && w.active) w.notified = false;   /* вкладка ожила — счётчик тревоги сбрасываем */
+    persistBg();
+  }
+  if (d.t === 'done') {
+    watchStop('mts');
+    /* «готово» принимаем только если оно от того же прогона, что ждёт foghub */
+    if (pendingFh && pendingFh.runKey && d.key && String(d.key) !== pendingFh.runKey) return;
+    flushPendingFh('fogplay отчитался');
     return;
   }
-  if (msg && msg.t === 'evt' && msg.detail && (msg.detail.t === 'authLost' || msg.detail.t === 'authRestored')) {
-    const d = msg.detail;
+  if (d.t === 'fhDone') { watchStop('fh'); return; }
+  if (d.t === 'stalled') {
+    const site = d.site === 'fh' ? 'foghub' : 'fogplay';
+    say('⨯ ' + site + ': вкладка перестала отвечать во время прогона');
+    notifySite(d.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': вкладка перестала отвечать во время прогона. Откройте вкладку кабинета и проверьте страницу.');
+    return;
+  }
+  if (d.t === 'authLost' || d.t === 'authRestored') {
     const site = d.site === 'fh' ? 'foghub' : 'fogplay';
     if (d.t === 'authLost') {
       say('НЕТ ВХОДА в ' + site + ': переключение не выполнено' + (d.total ? (' (остановлено на компе ' + (d.index + 1) + ' из ' + d.total + ')') : ''));
       notifySite(d.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': нет входа в кабинет — смена тарифов не выполнена. Войдите заново, догон будет автоматически в течение 10 минут.');
     } else {
       say(site + ': вход восстановлен — продолжаю прерванный прогон');
-      notifySite(d.site === 'fh' ? 'fh' : 'mts', '✓ ' + site + ': вход восстановлен, догон прерванной смены продолжается.');
+      notifySite(d.site === 'fh' ? 'fh' : 'mts', '✓ ' + site + ': вход восстановлен, догон прерванной смены продолжается.', true);
     }
     return;
   }
-  if (!msg || msg.t !== 'sched') return;
+  if (msg.t !== 'sched') return;
   load((plans) => {
     const n = nextDue(plans, new Date());
     sendResponse({ next: n ? { name: n.row.name, at: n.at, inMin: n.inMin } : null, clock: mskNow().clock });

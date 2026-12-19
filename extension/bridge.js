@@ -51,8 +51,11 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.t !== 'cmd') return;
     if (!IS_TOP) { try { sendResponse({ ok: false, skipped: 'не верхний фрейм' }); } catch (e) {} return; }
-    const payload = Object.assign({}, msg, { __seq: Date.now() + '-' + Math.floor(Math.random() * 1e6) });
-    if (isCmdRepeat(payload.cmd + ':' + JSON.stringify(payload.plan || payload.cfg || ''))) {
+    /* если команда пришла со своим __seq (страница расширения ставит его на каждое
+       нажатие) — сохраняем: тогда дедупликация различает два разных нажатия и не
+       проглатывает повторный «СТАРТ» того же плана. Свой __seq ставим только чужим командам */
+    const payload = msg.__seq ? Object.assign({}, msg) : Object.assign({}, msg, { __seq: Date.now() + '-' + Math.floor(Math.random() * 1e6) });
+    if (isCmdRepeat(payload.cmd + ':' + String(payload.__seq || '') + ':' + JSON.stringify(payload.plan || payload.cfg || ''))) {
       try { chrome.runtime.sendMessage({ t: 'evt', detail: { t: 'log', text: 'мост: команда ' + payload.cmd + ' уже была меньше 15 с назад — повтор пропущен' } }); } catch (e) {}
       try { sendResponse({ ok: true, deduped: true }); } catch (e) {}
       return;

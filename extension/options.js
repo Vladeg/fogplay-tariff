@@ -3,21 +3,13 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.8.1';
+  const VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '4.9.0';
   const ALIVE_MS = 12 * 3600000; /* периодических опросов нет: считаем мост живым с последнего ответа, проверку делает фон перед сменой */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
   const STATE_KEY = 'fogplay_state';
   const FH_STATE_KEY = 'fogplay_fh_state';
-  const TARIFF_MIN = 28;   /* минимальный тариф платформы */
-  const FH_FACTOR = 1.25;  /* цена foghub = тариф fogplay с поправкой сервиса */
-
-  /* цена для foghub из тарифа fogplay (37,5 → 38) */
-  function fhPrice(tariff) {
-    const t = Number(tariff);
-    if (!isFinite(t) || t <= 0) return 0;
-    return Math.round(t * FH_FACTOR);
-  }
+  /* FH_FACTOR, TARIFF_MIN и fhPrice приходят из shared.js (подключён в options.html) */
 
   let computers = [];
   let tariffs = [];
@@ -75,7 +67,10 @@
 
   function cmd(payload, cb) {
     if (!tabId) { addLog('', 'нет выбранной вкладки кабинета — откройте «Компьютеры» и нажмите «Обновить список»', 'err'); setStatus(false); if (cb) cb(false); return; }
-    chrome.tabs.sendMessage(tabId, { t: 'cmd', ...payload }, (resp) => {
+    /* __seq уникален для каждого нажатия: иначе мост и исполнитель глотали бы
+       второй запуск того же плана (например, сразу после «Стоп») как дубль */
+    const withSeq = Object.assign({ __seq: Date.now() + '-o' + Math.floor(Math.random() * 1e6) }, payload);
+    chrome.tabs.sendMessage(tabId, { t: 'cmd', ...withSeq }, (resp) => {
       if (chrome.runtime.lastError) {
         addLog('', 'вкладка ' + tabId + ' не отвечает: ' + chrome.runtime.lastError.message, 'err');
         setStatus(false);
@@ -115,7 +110,8 @@
       if (cb) cb(false);
       return false;
     }
-    chrome.tabs.sendMessage(fhTabId, { t: 'cmd', ...payload }, (resp) => {
+    const withSeq = Object.assign({ __seq: Date.now() + '-of' + Math.floor(Math.random() * 1e6) }, payload);
+    chrome.tabs.sendMessage(fhTabId, { t: 'cmd', ...withSeq }, (resp) => {
       if (chrome.runtime.lastError) {
         addLog('', 'foghub: вкладка ' + fhTabId + ' не отвечает: ' + chrome.runtime.lastError.message, 'err');
         fhConnected = false; fhTabId = null; refreshFhTabs();
@@ -156,7 +152,7 @@
       if (names !== prev) { renderList(); addLog('', 'список: ' + computers.length + ' компов — ' + computers.map((c) => c.name + (c.id ? '#' + c.id : '')).join(', ')); }
       else updatePcHeaders();
     } else if (d.t === 'log') {
-      addLog(d.at, (d.site === 'fh' ? 'foghub: ' : '') + d.text);
+      addLog(d.at, (d.site === 'fh' ? 'foghub: ' : '') + d.text, d.cls || undefined);
     } else if (d.t === 'progress') {
       runIndex = d.index || 0; runTotal = d.total || 0; runName = d.name || '';
       addLog('', '(' + d.index + '/' + d.total + ') ' + d.name);
@@ -210,7 +206,10 @@
       const site = d.site === 'fh' ? 'foghub' : 'fogplay';
       addLog(d.at, '⨯ ' + site + ': нет входа в кабинет — переключение не выполнено' + (d.total ? (' (остановлено на компе ' + (d.index + 1) + ' из ' + d.total + ')') : ''), 'err');
       if (d.site === 'fh') fhConnected = true, fhLastSeen = Date.now(); else { connected = true; lastSeenAt = Date.now(); }
-      renderState();
+      /* прогон не «выполняется» — он остановлен на входе: иначе прогресс-бар замирает,
+         а через 90 с приходит ложное «вкладка перестала отвечать» */
+      running = false; stalledNotified = false;
+      renderState(); renderProgress(); renderStatus();
     } else if (d.t === 'authRestored') {
       addLog(d.at, (d.site === 'fh' ? 'foghub' : 'fogplay') + ': вход восстановлен — догоняю прерванную смену', 'ok');
     } else if (d.t === 'cfgAck') {
@@ -305,7 +304,7 @@
   let clockOffsetMs = 0;   /* поправка: часы кабинета сверены с сервером fogplay.mts.ru */
 
   function mskParts(d) {
-    const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(d);
+    const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23' }).formatToParts(d);
     const get = (t) => { const x = p.find((q) => q.type === t); return x ? x.value : '00'; };
     const day = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', weekday: 'short', day: '2-digit', month: '2-digit' }).formatToParts(d);
     const dv = day.find((q) => q.type === 'day'); const mv = day.find((q) => q.type === 'month'); const wv = day.find((q) => q.type === 'weekday');
@@ -844,9 +843,9 @@
 
   function mskStamp(d) {
     try {
-      return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(d || new Date());
+      return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23' }).format(d || new Date());
     } catch (e) {
-      return (d || new Date()).toLocaleTimeString('ru-RU', { hour12: false });
+      return (d || new Date()).toLocaleTimeString('ru-RU', { hour12: false, hourCycle: 'h23' });
     }
   }
 
@@ -950,8 +949,11 @@
     refreshFhTabs(() => {
       if (!fhTabId) { addLog('', 'foghub: вкладка cabinets не найдена — откройте https://foghub.ru/pc/index', 'err'); return; }
       const now = mskNow().mins;
-      const plan = names.map((n) => ({ name: n, price: expectedFh(n, now) })).filter((p) => p.price > 0);
-      const low = names.map((n) => ({ name: n, price: expectedFh(n, now) })).filter((p) => p.price > 0 && (p.price / FH_FACTOR) < TARIFF_MIN);
+      const withPrice = names.map((n) => ({ name: n, price: expectedFh(n, now) })).filter((p) => p.price > 0);
+      /* компы с тарифом ниже минимума платформы ИСКЛЮЧАЕМ из плана (как и в фоновом скрипте):
+         раньше здесь только логировали, а цена всё равно уходила на foghub */
+      const low = withPrice.filter((p) => (p.price / FH_FACTOR) < TARIFF_MIN);
+      const plan = withPrice.filter((p) => (p.price / FH_FACTOR) >= TARIFF_MIN);
       if (low.length) addLog('', 'foghub: пропущено из-за минимума платформы ' + TARIFF_MIN + ': ' + low.map((p) => p.name).join(', '), 'warn');
       if (!plan.length) { addLog('', 'foghub: менять нечего — ни у одного компьютера нет активной строки с тарифом'); return; }
       addLog('', 'foghub: запускаю установку цен (' + plan.length + ' компов) — ' + plan.map((p) => p.name + '→' + p.price).join(', '));

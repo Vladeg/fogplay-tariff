@@ -46,8 +46,10 @@
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.t !== 'cmd') return;
     if (!IS_TOP) { try { sendResponse({ ok: false, skipped: 'не верхний фрейм' }); } catch (e) {} return; }
-    const payload = Object.assign({}, msg, { __seq: Date.now() + '-' + Math.floor(Math.random() * 1e6) });
-    if (isCmdRepeat(payload.cmd + ':' + JSON.stringify(payload.plan || payload.cfg || ''))) {
+    /* свой __seq только чужим командам; пришедший с __seq страницы расширения сохраняем —
+       иначе дедупликация проглотит повторный запуск того же плана */
+    const payload = msg.__seq ? Object.assign({}, msg) : Object.assign({}, msg, { __seq: Date.now() + '-' + Math.floor(Math.random() * 1e6) });
+    if (isCmdRepeat(payload.cmd + ':' + String(payload.__seq || '') + ':' + JSON.stringify(payload.plan || payload.cfg || ''))) {
       try { chrome.runtime.sendMessage({ t: 'evt', detail: { t: 'log', text: 'мост foghub: команда ' + payload.cmd + ' уже была меньше 15 с назад — повтор пропущен' } }); } catch (e) {}
       try { sendResponse({ ok: true, deduped: true }); } catch (e) {}
       return;

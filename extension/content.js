@@ -2,7 +2,7 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = '4.8.1';
+  const VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '4.9.0';
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 
@@ -27,11 +27,12 @@
   function loadTask() {
     let t = null;
     try { const raw = sessionStorage.getItem(TASK_KEY); t = raw ? JSON.parse(raw) : null; } catch (e) { t = null; }
-    if (t && Date.now() - (t.at || 0) > (t.action === 'run' ? 600000 : 240000)) { clearTask(); return null; }
+    /* срок жизни считаем от НАЧАЛА прогона (startedAt), а не от последнего сохранения:
+       иначе бесконечные перезагрузки «не открылся список» продлевают задачу вечно */
+    if (t && Date.now() - (t.startedAt || t.at || 0) > (t.action === 'run' ? 600000 : 240000)) { clearTask(); return null; }
     return t;
   }
   function clearTask() { try { sessionStorage.removeItem(TASK_KEY); } catch (e) {} }
-  let taskActive = false;
 
   /* защита от повторной доставки той же команды */
   const recentCmds = new Map();
@@ -153,7 +154,7 @@
   function nowMsk() { return new Date(Date.now() + clock.offsetMs); }
   function mskFmt(d, withSec) {
     try {
-      return new Intl.DateTimeFormat('ru-RU', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', second: withSec ? '2-digit' : undefined, hour12: false }).format(d || nowMsk());
+      return new Intl.DateTimeFormat('ru-RU', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', second: withSec ? '2-digit' : undefined, hour12: false, hourCycle: 'h23' }).format(d || nowMsk());
     } catch (e) {
       const p = nowMsk();
       const hh = (((p.getUTCHours() + 3) % 24) + 24) % 24;
@@ -196,11 +197,11 @@
     const step = () => {
       if (!outbox.length) { outboxBusy = false; return; }
       const payload = outbox.shift();
+      /* атрибут НЕ снимаем: __seq уникален, каждое значение гарантированно новое,
+         наблюдатель моста видит мутацию на каждой записи. Раньше атрибут снимали через
+         70 мс, и если главный поток сайта был занят дольше — событие терялось молча */
       try { document.documentElement.setAttribute(EVT_ATTR, JSON.stringify(payload)); } catch (e) {}
-      setTimeout(() => {
-        try { document.documentElement.removeAttribute(EVT_ATTR); } catch (e) {}
-        setTimeout(step, 70);
-      }, 70);
+      setTimeout(step, 70);
     };
     step();
   }
@@ -219,7 +220,7 @@
     while ((outbox.length || outboxBusy) && Date.now() - t0 < limit) await sleep(80);
     await sleep(200);
   }
-  function log(msg) { post({ t: 'log', text: msg, at: mskFmt(new Date(), true), key: runKey }); }
+  function log(msg, cls) { post({ t: 'log', text: msg, at: mskFmt(new Date(), true), key: runKey, cls: cls || '' }); }
 
   /* ── карточки компьютеров: имя + id из ссылки ── */
   const NAME_RE = /^[A-ZА-ЯЁ0-9]{2,16}$/i;
@@ -476,7 +477,10 @@
     const after = norm((block.querySelector('.form-field__select-label') || {}).textContent || '');
     log('выбран тариф: ' + pick.label + ' (в поле теперь «' + after + '»)' + (okApplied ? '' : ' — применение не подтверждено'));
     if (after && wantPrice && !isNaN(wantPrice) && !new RegExp('(^|\\D)' + wantPrice + '(\\D|$)').test(after)) {
-      log('⚠ поле тарифа показывает «' + after + '», ожидалось ' + wantPrice);
+      log('⚠ поле тарифа показывает «' + after + '», ожидалось ' + wantPrice, 'err');
+      /* без подтверждения и без нужного значения в поле — считаем смену несостоявшейся:
+         иначе прогон идёт дальше с фактической ошибкой, а в отчёте «успех» */
+      if (!okApplied) throw new Error('тариф не применился: в поле «' + after + '», ожидалось ' + wantPrice);
     }
     return { price: pick.price, label: pick.label, skipped: false };
   }
@@ -747,20 +751,6 @@
     return true;
   }
 
-  let listWatchOn = false;
-  let listWatchTimer = null;
-  function watchListChanges() {
-    if (listWatchOn) return;
-    listWatchOn = true;
-    try {
-      new MutationObserver(() => {
-        if (state.running || taskActive || document.hidden) return;
-        if (listWatchTimer) clearTimeout(listWatchTimer);
-        listWatchTimer = setTimeout(() => { listWatchTimer = null; if (!state.running && !taskActive && !document.hidden) publishList(false); }, 1200);
-      }).observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['value'] });
-    } catch (e) {}
-  }
-
   async function oneInterval(item, iv, scope) {
     const s = hhmm(iv.start), e = hhmm(iv.end);
     if (!s || !e) throw new Error('кривое время ' + iv.start + '–' + iv.end);
@@ -848,7 +838,7 @@
 
   /* минуты по Москве (0..1439) */
   function mskMinutes(d) {
-    const s = new Intl.DateTimeFormat('en-GB', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', hour12: false }).format(d || nowMsk());
+    const s = new Intl.DateTimeFormat('en-GB', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', hour12: false, hourCycle: 'h23' }).format(d || nowMsk());
     const p = s.split(':').map(Number);
     return p[0] * 60 + p[1];
   }
@@ -897,7 +887,17 @@
   }
 
   function saveRunStage(index, phase) {
-    saveTask({ action: 'run', plan: state.plan, index: index, total: state.total, skipped: state.skipped || 0, key: runKey, surveyed: !!state.surveyed, phase: phase || 'run', cfg: cfg, pausedAt: phase === 'auth' ? Date.now() : (state.pausedAt || 0) });
+    saveTask({
+      action: 'run', plan: state.plan, index: index, total: state.total, skipped: state.skipped || 0,
+      key: runKey, surveyed: !!state.surveyed, phase: phase || 'run', cfg: cfg,
+      pausedAt: phase === 'auth' ? Date.now() : (state.pausedAt || 0),
+      /* состояние, которое иначе теряется при перезагрузке страницы сайтом: */
+      startedAt: state.startedAt || Date.now(),
+      wrongTry: state.wrongTry || 0,
+      surveyTries: state.surveyTries || 0,
+      failed: state.failed || [],
+      doneCount: state.done || 0,
+    });
   }
 
   /* ── вход в cabinets fogplay: активен или нет ── */
@@ -1057,13 +1057,22 @@
   async function ensureSurvey() {
     if (state.surveyed) return 'run';
     if (!isListPage()) {
-      log('собираю текущее состояние компов — перехожу к списку');
+      state.surveyTries = (state.surveyTries || 0) + 1;
+      if (state.surveyTries > 4) {
+        /* список не открывается (500, пустой ответ, сайт капризничает): не ходим вечно */
+        log('⨯ список компьютеров не открылся за ' + state.surveyTries + ' попытки (' + location.pathname + ') — прогон остановлен', 'err');
+        state.failed = (state.plan || []).map((p) => p.name);
+        finishRun();
+        return 'nav';
+      }
+      log('собираю текущее состояние компов — перехожу к списку (попытка ' + state.surveyTries + ' из 5)');
       await gap('перейти к списку компьютеров');
       saveRunStage(0);
       await flushOutbox(8000);
       location.href = LIST_URL();
       return 'nav';
     }
+    state.surveyTries = 0;
     return surveyStage() ? 'run' : 'done';
   }
 
@@ -1079,9 +1088,13 @@
     if (authState() === 'none') { log('⨯ fogplay: нет входа в cabinets — запуск не начат', 'err'); post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: 0, total: plan.length, name: '' }); return; }
     runKey = 'r' + Date.now();
     state.running = true; state.abort = false; state.failed = []; state.done = 0; state.skipped = 0;
-    state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false; state.wrongTry = 0;
+    state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false;
+    state.wrongTry = 0; state.surveyTries = 0; state.startedAt = Date.now();
+    state.pausedAt = 0;
+    stepNo = 0; lastActionAt = 0;
     const intervalsTotal = plan.reduce((s, p) => s + (p.intervals || []).length, 0);
     log('старт: ' + plan.length + ' компов, ' + intervalsTotal + ' изменений · по Москве ' + mskFmt(new Date(), true) + ' (' + clock.source + ')');
+    if (state.heartbeat) clearInterval(state.heartbeat);
     state.heartbeat = setInterval(beat, 5000);
     saveRunStage(0);
     proceed().catch((e) => { log('✗ запуск прерван: ' + e.message); finishRun(); });
@@ -1091,14 +1104,22 @@
     if (task.cfg) { cfg = Object.assign({}, DEFAULTS, task.cfg); saveCfg(); }
     const ageSec = Math.round((Date.now() - (task.at || Date.now())) / 1000);
     runKey = task.key || ('r' + Date.now());
-    state.running = true; state.abort = false; state.failed = []; state.done = 0;
+    state.running = true; state.abort = false;
+    state.failed = Array.isArray(task.failed) ? task.failed.slice() : [];
+    state.done = task.doneCount || 0;
     state.plan = task.plan || []; state.total = task.total || state.plan.length;
     state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
     state.surveyed = !!task.surveyed;
     state.skipped = task.skipped || 0;
-    state.wrongTry = 0;
+    /* счётчики переживают перезагрузку страницы, иначе зацикливание «не тот компьютер»
+       и «список не открылся» бесконечно */
+    state.wrongTry = task.wrongTry || 0;
+    state.surveyTries = task.surveyTries || 0;
+    state.startedAt = task.startedAt || task.at || Date.now();
+    stepNo = 0; lastActionAt = 0;
     if (state.index >= state.plan.length) { log('запуск уже пройден целиком (компов в плане: ' + state.total + ') — дозавершаю'); finishRun(); return true; }
     log('продолжаю запуск, начатый ' + mskFmt(new Date(task.at || Date.now()), true) + ' (' + ageSec + ' с назад): комп ' + (state.index + 1) + ' из ' + state.total + ' · ' + ((state.plan[state.index] || {}).name || ''));
+    if (state.heartbeat) clearInterval(state.heartbeat);
     state.heartbeat = setInterval(beat, 5000);
     await proceed().catch((e) => { log('✗ продолжение прервано: ' + e.message); finishRun(); });
     return true;
@@ -1331,9 +1352,12 @@
   async function resumeTask() {
     const task = loadTask();
     if (!task) return false;
-    clearTask();
+    /* задачу НЕ стираем сразу: первое новое сохранение происходит через несколько секунд
+       (пауза + переход), и минутная перезагрузка сайта в этом окне не должна убить прогон.
+       clearTask ниже — только на ветках, где задача признана непроходемой */
 
     if (task.action === 'tariffsModal') {
+      clearTask();
       if (!isListPage()) { log('✗ не удалось открыть страницу «Компьютеры»'); return false; }
       log('на странице «Компьютеры», читаю тарифы из окна «Добавить время»');
       try {
@@ -1347,13 +1371,14 @@
     if (task.action === 'tariffs') {
       if (isTariffsPage() && watchTariffText(15000)) return true;
       if (isListPage()) return await tariffsModalFlow();
+      clearTask();
       log('задача «тарифы» потеряла страницу — сбрасываю');
       return false;
     }
 
     if (task.action === 'run') {
-      if (!Array.isArray(task.plan) || !task.plan.length) { log('✗ задача запуска пуста — сбрасываю'); return false; }
-      if (task.phase === 'stop') { log('остановка была запрошена ранее — прогон не продолжаю'); return false; }
+      if (!Array.isArray(task.plan) || !task.plan.length) { clearTask(); log('✗ задача запуска пуста — сбрасываю'); return false; }
+      if (task.phase === 'stop') { clearTask(); log('остановка была запрошена ранее — прогон не продолжаю'); return false; }
       if (task.phase === 'auth') {
         if (authState() === 'none') {
           state.plan = task.plan; state.total = task.total || task.plan.length; state.index = task.index || 0; state.pausedAt = task.pausedAt || Date.now();
@@ -1361,16 +1386,18 @@
           return true;
         }
         const age = Date.now() - (task.pausedAt || task.at || 0);
-        if (age > AUTH_PAUSE_MS) { log('fogplay: прогон, прерванный из-за отсутствия входа ' + Math.round(age / 60000) + ' мин назад, не догоняем (окно ' + Math.round(AUTH_PAUSE_MS / 60000) + ' мин)', 'warn'); return false; }
+        if (age > AUTH_PAUSE_MS) { clearTask(); log('fogplay: прогон, прерванный из-за отсутствия входа ' + Math.round(age / 60000) + ' мин назад, не догоняем (окно ' + Math.round(AUTH_PAUSE_MS / 60000) + ' мин)', 'warn'); return false; }
         log('fogplay: вход восстановлен — догоняю прерванный прогон с компa ' + ((task.index || 0) + 1) + ' из ' + (task.total || task.plan.length));
         post({ t: 'authRestored', site: 'mts', at: mskFmt(new Date(), true) });
         task.phase = 'run';
       }
-      if (!isListPage() && !onEditPage()) { log('✗ нет ни списка компьютеров, ни страницы компьютера'); return false; }
+      /* страница может быть любой (в т.ч. потерянной после редиректа на вход):
+         resumeRun → proceed → ensureSurvey сам отводит прогон к списку */
       await resumeRun(task);
       return true;
     }
 
+    clearTask();
     return false;
   }
 
@@ -1407,7 +1434,9 @@
     if (!IS_TOP) return;
     if (msg.__seq && msg.__seq === lastSeq) return;
     lastSeq = msg.__seq || '';
-    const key = action + ':' + JSON.stringify(msg.plan || msg.cfg || '');
+    /* ключ дедупликации включает __seq: иначе второй «СТАРТ» того же плана
+       (например, сразу после «Стоп») молча проглатывался */
+    const key = action + ':' + String(msg.__seq || '') + ':' + JSON.stringify(msg.plan || msg.cfg || '');
     if (isDuplicate(key)) return;
     if (action !== 'log' && action !== 'cfg' && action !== 'collect') log('команда: ' + action);
     if (action === 'cfg') { cfg = Object.assign({}, DEFAULTS, msg.cfg || {}); saveCfg(); post({ t: 'cfgAck', cfg: cfg }); }
@@ -1435,7 +1464,17 @@
     }
   }
 
-  document.addEventListener('fpt:cmd', (ev) => handleCmd((ev && ev.detail) || {}));
+  /* если команда была выставлена в атрибут до регистрации наблюдателя — не теряем её */
+  function takePendingCmd() {
+    try {
+      const raw = document.documentElement.getAttribute(CMD_ATTR);
+      if (raw) {
+        document.documentElement.removeAttribute(CMD_ATTR);
+        const m = JSON.parse(raw);
+        if (m) handleCmd(m);
+      }
+    } catch (e) {}
+  }
 
   new MutationObserver((records) => {
     records.forEach((r) => {
@@ -1446,8 +1485,15 @@
       if (msg) handleCmd(msg);
     });
   }).observe(document.documentElement, { attributes: true, attributeFilter: [CMD_ATTR] });
+  takePendingCmd();
 
-  window.addEventListener('error', (e) => { try { post({ t: 'log', text: 'ошибка на странице кабинета: ' + (e.message || e.type), at: mskFmt(new Date(), true) }); } catch (x) {} });
+  window.addEventListener('error', (e) => {
+    /* ошибки сторонних скриптов сайта в журнал не пишем — только свои */
+    try {
+      if (e.filename && e.filename.indexOf(location.hostname) < 0) return;
+      log('✗ ошибка страницы/скрипта: ' + (e.message || e.type), 'err');
+    } catch (x) {}
+  });
 
   const IS_TOP = (function () {
     try { return window.self === window.top; } catch (e) { return false; }
@@ -1489,7 +1535,9 @@
     if (authState() === 'none') {
       const t = loadTask();
       post({ t: 'log', text: 'открыта страница входа — сессия fogplay не активна' + (t ? ('; незавершённый прогон сохранён (комп ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?') + ')') : ''), at: mskFmt(new Date(), true) });
-      post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: (t && t.index) || 0, total: (t && t.total) || 0, name: '' });
+      /* тревогу (и пуш) шлём только если был прогон, который прервался:
+         просто открыть страницу входа — ещё не потеря смены */
+      if (t) post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: t.index || 0, total: t.total || 0, name: ((t.plan || [])[t.index || 0] || {}).name || '' });
       return;
     }
 
@@ -1504,7 +1552,6 @@
     /* в простое ничего не собираем: список читаем только по явной команде (проверка или прогон).
        Часы сверяем один раз при загрузке страницы; периодических опросов сайта нет. */
   }
-  window.addEventListener('error', (e) => { try { log('✗ ошибка страницы/скрипта: ' + (e.message || e.type)); } catch (x) {} });
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
   setTimeout(boot, 1200);
 })();

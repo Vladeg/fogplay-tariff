@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.8.1';
+  const VERSION = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '4.9.0';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
@@ -41,7 +41,7 @@
   function mskFmt(d, withSec) {
     const x = d || new Date(Date.now() + clock.offsetMs);
     try {
-      return new Intl.DateTimeFormat('ru-RU', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', second: withSec ? '2-digit' : undefined, hour12: false }).format(x);
+      return new Intl.DateTimeFormat('ru-RU', { timeZone: MSK_TZ, hour: '2-digit', minute: '2-digit', second: withSec ? '2-digit' : undefined, hour12: false, hourCycle: 'h23' }).format(x);
     } catch (e) {
       const hh = (((x.getUTCHours() + 3) % 24) + 24) % 24;
       const pad = (n) => (n < 10 ? '0' : '') + n;
@@ -71,15 +71,13 @@
     const step = () => {
       if (!outbox.length) { outboxBusy = false; return; }
       const payload = outbox.shift();
+      /* атрибут не снимаем: __seq уникален — мутация возникает на каждой записи */
       try { document.documentElement.setAttribute(EVT_ATTR, JSON.stringify(payload)); } catch (e) {}
-      setTimeout(() => {
-        try { document.documentElement.removeAttribute(EVT_ATTR); } catch (e) {}
-        setTimeout(step, 70);
-      }, 70);
+      setTimeout(step, 70);
     };
     step();
   }
-  function post(d) { outbox.push(Object.assign({ at: mskFmt(new Date(), true) }, d)); pumpOutbox(); }
+  function post(d) { outbox.push(Object.assign({ at: mskFmt(new Date(), true), __seq: Date.now() + '-fh' + Math.floor(Math.random() * 1e6) + '-' + outbox.length }, d)); pumpOutbox(); }
   function log(text, kind) { post({ t: 'log', site: 'fh', text: text, kind: kind || '' }); }
 
   async function flushOutbox(ms) {
@@ -111,8 +109,7 @@
   }
   function clearTask() { try { sessionStorage.removeItem(TASK_KEY); } catch (e) {} }
 
-  const state = { running: false, abort: false, plan: [], index: 0, total: 0, phase: 'open', item: null, key: '', heartbeat: null };
-  let taskActive = false;
+  const state = { running: false, abort: false, plan: [], index: 0, total: 0, phase: 'open', item: null, key: '', heartbeat: null, openTries: 0, openIdx: -1 };
   let navigating = false;
   function go(url) {
     navigating = true;
@@ -262,7 +259,15 @@
     post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: state.index, total: state.total, name: (state.plan[state.index] || {}).name || '' });
   }
   function stage() {
-    saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: state.phase, item: state.item, cfg: cfg });
+    saveTask({
+      action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total,
+      phase: state.phase, item: state.item, cfg: cfg,
+      /* abort и openTries иначе теряются при перезагрузке страницы:
+         «стоп» не переживёт сохранение, а лимит попыток не сработал бы */
+      abort: !!state.abort,
+      openTries: state.openTries || 0,
+      openIdx: state.openIdx,
+    });
   }
 
   function report(name, ok, note) {
@@ -336,11 +341,31 @@
     log('нажимаю «Сохранить» для ' + it.name);
     navigating = true;
     try { btn.click(); } catch (e) { navigating = false; log('✗ ' + it.name + ': клик по «Сохранить» не удался: ' + (e && e.message || e), 'err'); }
+    /* если сайт сохранил без перезагрузки страницы (AJAX или тихая валидация),
+       машина состояний иначе навсегда застревает в фазе verify — через 15 с проверяем сами */
+    setTimeout(() => {
+      if (!state.running || navigating !== true || state.phase !== 'verify') return;
+      log('⚠ ' + ((state.item || {}).name || '') + ': после «Сохранить» страница не перезагрузилась — проверяю результат сам', 'warn');
+      navigating = false;
+      proceed().catch((e) => log('✗ FH: ' + (e && e.message || e), 'err'));
+    }, 15000);
   }
 
   async function openPhase() {
     if (state.index >= state.total) { log('все компьютеры пройдены'); finishRun(); return; }
     const it = state.plan[state.index];
+
+    /* защита от цикла «список ↔ настройка»: если страница настройки не открывается
+       (изменился id или маршрут), после 6 заходов на одном и том же компьютере
+       пропускаем его, а не ходим вечно. Счётчик сбрасывается при смене компьютера */
+    if (state.openIdx !== state.index) { state.openIdx = state.index; state.openTries = 0; }
+    state.openTries = (state.openTries || 0) + 1;
+    if (state.openTries > 6) {
+      log('⚠ ' + it.name + ': страница настройки не открывается стабильно — пропуск', 'warn');
+      report(it.name, false, 'настройка не открылась');
+      state.index++; state.openTries = 0; state.openIdx = -1; state.phase = 'open'; stage();
+      return openPhase();
+    }
 
     if (!onListPage()) {
       log('перехожу к списку компьютеров foghub');
@@ -354,14 +379,14 @@
     if (!found.row) {
       log('⚠ ' + it.name + ': в списке foghub не найден (' + found.how + ') — пропуск', 'warn');
       report(it.name, false, 'нет в списке foghub: ' + found.how);
-      state.index++; stage();
+      state.index++; state.openTries = 0; stage();
       return openPhase();
     }
     const row = found.row;
     if (row.status === 'FH не доступен' || row.status === 'Требуется обновление') {
       log('⚠ ' + it.name + ': пропуск — статус «' + row.status + '»', 'warn');
       report(it.name, false, 'статус «' + row.status + '»');
-      state.index++; stage();
+      state.index++; state.openTries = 0; stage();
       return openPhase();
     }
 
@@ -409,9 +434,13 @@
     state.plan = task.plan || []; state.total = task.total || state.plan.length;
     state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
     state.phase = task.phase || 'open'; state.item = task.item || null;
+    state.openTries = task.openTries || 0;
+    state.openIdx = typeof task.openIdx === 'number' ? task.openIdx : -1;
+    stepNo = 0; lastActionAt = 0;
     log('продолжаю FH запуск (страница перезагрузилась): комп ' + Math.min(state.index + 1, state.total) + ' из ' + state.total + ' · фаза ' + state.phase);
+    if (state.heartbeat) clearInterval(state.heartbeat);
     state.heartbeat = setInterval(fhBeat, 5000);
-    await proceed().catch((e) => { log('✗ FH продолжение прервано: ' + e.message); finishRun(); });
+    await proceed().catch((e) => { log('✗ FH продолжение прервано: ' + (e && e.message || e), 'err'); finishRun(); });
   }
 
   /* ── команды ── */
@@ -441,7 +470,7 @@
     else if (action === 'stop') {
       state.abort = true;
       /* остановка должна пережить перезагрузку страницы: пишем её в задачу */
-      if (state.running) saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: 'open', item: state.item, cfg: cfg, abort: true });
+      if (state.running) saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: 'open', item: state.item, cfg: cfg, abort: true, openTries: state.openTries || 0 });
       else clearTask();
       log('FH остановка запрошена');
     }
@@ -456,7 +485,17 @@
     return false;
   }
 
-  document.addEventListener('fptfh:cmd', (ev) => { const d = (ev && ev.detail) || {}; if (!isDuplicate(JSON.stringify(d))) handleCmd(d); });
+  /* если команда была выставлена в атрибут до регистрации наблюдателя — не теряем её */
+  function takePendingCmd() {
+    try {
+      const raw = document.documentElement.getAttribute(CMD_ATTR);
+      if (raw) {
+        document.documentElement.removeAttribute(CMD_ATTR);
+        const m = JSON.parse(raw);
+        if (m) handleCmd(m);
+      }
+    } catch (e) {}
+  }
 
   new MutationObserver((records) => {
     records.forEach((r) => {
@@ -467,6 +506,7 @@
       if (msg && !isDuplicate(String(msg.__seq || '') + ':' + String(msg.cmd || ''))) handleCmd(msg);
     });
   }).observe(document.documentElement, { attributes: true, attributeFilter: [CMD_ATTR] });
+  takePendingCmd();
 
   const IS_TOP = (function () { try { return window.self === window.top; } catch (e) { return false; } })();
 
@@ -478,7 +518,8 @@
     if (auth === 'none') {
       const t = loadTask();
       log('открыта страница входа — сессия foghub не активна' + (t ? ('; незавершённый прогон сохранён (комп ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?') + ')') : ''), 'err');
-      post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: (t && t.index) || 0, total: (t && t.total) || 0, name: (t && t.plan && t.plan[t.index] && t.plan[t.index].name) || '' });
+      /* тревогу (и пуш) шлём только если был прогон, который прервался */
+      if (t) post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: t.index || 0, total: t.total || 0, name: (t.plan && t.plan[t.index] && t.plan[t.index].name) || '' });
       return;
     }
     log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с');
@@ -492,17 +533,21 @@
         } else {
           log('foghub: вход восстановлен — догоняю прерванный прогон с компa ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?'));
           post({ t: 'authRestored', site: 'fh', at: mskFmt(new Date(), true) });
-          taskActive = true;
           t.phase = 'open';
           resumeRun(t);
           return;
         }
-      } else if (t && t.action === 'run') { taskActive = true; resumeRun(t); return; }
+      } else if (t && t.action === 'run') { resumeRun(t); return; }
       /* в простое список не читаем и не публикуем: только по явной команде проверки или прогона */
     });
   }
 
-  window.addEventListener('error', (e) => { try { log('✗ ошибка страницы foghub: ' + (e.message || e.type)); } catch (x) {} });
+  window.addEventListener('error', (e) => {
+    try {
+      if (e.filename && e.filename.indexOf(location.hostname) < 0) return;
+      log('✗ ошибка страницы foghub: ' + (e.message || e.type), 'err');
+    } catch (x) {}
+  });
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание foghub: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
   setTimeout(boot, 1200);
 })();
