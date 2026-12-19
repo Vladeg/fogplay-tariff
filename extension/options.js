@@ -125,12 +125,14 @@
   }
 
   /* ── приём событий ── */
+  let evtErrCount = 0;
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.t !== 'evt' || !msg.detail) return;
     const d = msg.detail;
     lastEventAt = Date.now();
     eventCount++; events = d.t; renderCounters();
 
+    try {
     if (d.t === 'pcList') {
       const fresh = d.computers || [];
       const prevNames = computers.map((c) => String(c.name).toUpperCase()).join('|');
@@ -245,6 +247,15 @@
       renderStatus();
     } else {
       addLog('', 'событие: ' + d.t);
+    }
+    } catch (e) {
+      /* одно плохое событие не должно глушить остальные; если сам addLog сломан —
+         показываем ошибку в строке счётчиков, а не молчим */
+      evtErrCount++;
+      try {
+        const c = $('#counters');
+        if (c) c.textContent += ' · ошибок обработки: ' + evtErrCount + ' (' + (e && e.message || e) + ')';
+      } catch (e2) {}
     }
   });
 
@@ -877,9 +888,33 @@
     }
     logAppend(stamp, text, kind);
     const entry = logStore[logStore.length - 1];
-    const node = logPaint(entry);
-    logSeen.set(key, { lastAt: now, count: 1, entry: entry, node: node });
+    logSeen.set(key, { lastAt: now, count: 1, entry: entry, node: null });
+    try {
+      const node = logPaint(entry);
+      const rec = logSeen.get(key);
+      if (rec) rec.node = node;
+      const box = $('#log');
+      if (box) box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      /* отрисовка строки не удалась (например, нет элемента журнала):
+         перестраиваем журнал из хранилища целиком — он снова живой */
+      try { logRebuild(); } catch (e2) {}
+    }
+    renderLogCount();
+  }
+
+  /* полная перестройка журнала из хранилища: страховка от «счётчик растёт, журнал молчит» */
+  function logRebuild() {
     const box = $('#log');
+    if (!box) return;
+    box.innerHTML = '';
+    logLines = 0;
+    const tail = logStore.slice(-300);
+    tail.forEach((entry) => {
+      let node = null;
+      try { node = logPaint(entry); } catch (e) {}
+      if (node) logSeen.forEach((v) => { if (v.entry === entry) v.node = node; });
+    });
     box.scrollTop = box.scrollHeight;
     renderLogCount();
   }
