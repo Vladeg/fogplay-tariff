@@ -214,6 +214,7 @@ function schedule(reason) {
    Нужна, чтобы отличать «сайт заблокировал доступ» от «сломалась вкладка» */
 function probeSite(url, cb) {
   const t = setTimeout(() => cb(false), 12000);
+  say('запрос к сайту: ' + url + ' (проверка доступности перед сменой)');
   fetch(url, { method: 'HEAD', cache: 'no-store' })
     .then((r) => { clearTimeout(t); cb(!!r && r.ok); })
     .catch(() => { clearTimeout(t); cb(false); });

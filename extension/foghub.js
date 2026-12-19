@@ -76,6 +76,7 @@
       }
     } catch (e) {}
     let real = null;
+    log('запрос к сайту: сверка часов (HEAD ' + LIST_PATH + ')');
     real = await fetchServerTime();
     if (real !== null) {
       clock.offsetMs = real - localNow;
@@ -571,8 +572,12 @@
       if (t) post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: t.index || 0, total: t.total || 0, name: (t.plan && t.plan[t.index] && t.plan[t.index].name) || '' });
       return;
     }
-    log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с');
-    syncClock().then(() => {
+    let navType = '?';
+    try { const nav = performance.getEntriesByType('navigation'); if (nav && nav[0] && nav[0].type) navType = nav[0].type; } catch (e) {}
+    log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname + ' · загрузка: ' + navType + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с');
+    /* часы не сверяем при загрузке: в простое это был единственный источник
+       обращений к сайту. Сверяем при прогоне и по команде */
+    {
       let t = loadTask();
       if (t && t.phase === 'auth') {
         const age = Date.now() - (t.pausedAt || t.at || 0);
@@ -588,7 +593,7 @@
         }
       } else if (t && t.action === 'run') { resumeRun(t); return; }
       /* в простое список не читаем и не публикуем: только по явной команде проверки или прогона */
-    });
+    }
   }
 
   window.addEventListener('error', (e) => {

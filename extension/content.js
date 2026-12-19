@@ -193,6 +193,7 @@
       }
     } catch (e) {}
     let real = null;
+    log('запрос к сайту: сверка часов (HEAD ' + '/merchant/computers/, затем /)');
     for (const path of ['/merchant/computers/', '/']) {
       real = await fetchServerTime(path);
       if (real !== null) break;
@@ -1565,11 +1566,19 @@
   function boot() {
     loadCfg();
     if (IS_TOP && /^https?:$/i.test(location.protocol)) {
-      post({ t: 'log', text: 'исполнитель ' + VERSION + ' загрузился: ' + location.pathname + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с', at: mskFmt(new Date(), true) });
+      /* тип загрузки выписываем, чтобы в журнале было видно, КТО перезагружает страницу:
+         reload — перезагрузила сама страница (keepalive сайта или location.reload()),
+         navigate — обычный переход, back_forward — история */
+      let navType = '?';
+      try {
+        const nav = performance.getEntriesByType('navigation');
+        if (nav && nav[0] && nav[0].type) navType = nav[0].type;
+      } catch (e) {}
+      post({ t: 'log', text: 'исполнитель ' + VERSION + ' загрузился: ' + location.pathname + ' · загрузка: ' + navType + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с', at: mskFmt(new Date(), true) });
     }
-    syncClock();
-
-    /* вложенный фрейм: одна проверка текста и тихое наблюдение 15 с, без периодических отчётов */
+    /* часы НЕ сверяем при каждой загрузке страницы: минутный keepalive-релоад сайта
+       сам по себе запрос, а сверка часов добавляла бы к нему ещё один. Сверяем при
+       прогоне и по команде «часы» — в простое плагин к сайту не обращается вовсе */
     if (!IS_TOP) return;   /* во вложенных фреймах ничего не читаем: данные тарифов берутся из верхнего фрейма */
 
     if (authState() === 'none') {
