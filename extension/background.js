@@ -209,17 +209,46 @@ function schedule(reason) {
   });
 }
 
+/* лёгкая проверка «сайт вообще доступен с этого компьютера»: HEAD без тела.
+   Нужна, чтобы отличать «сайт заблокировал доступ» от «сломалась вкладка» */
+function probeSite(url, cb) {
+  const t = setTimeout(() => cb(false), 12000);
+  fetch(url, { method: 'HEAD', cache: 'no-store' })
+    .then((r) => { clearTimeout(t); cb(!!r && r.ok); })
+    .catch(() => { clearTimeout(t); cb(false); });
+}
+
 /* проверка доступности обоих кабинетов — один раз, непосредственно перед сменой */
 function preflight(atClock, cb) {
-  const rep = { mtsTab: null, fhTab: null, mtsOk: false, fhOk: false };
+  const rep = { mtsTab: null, fhTab: null, mtsOk: false, fhOk: false, mtsSite: null, fhSite: null };
   let answered = 0;
   let finished = false;
   const finish = () => {
     if (finished) return;
     finished = true;
     clearTimeout(timer);
-    say('проверка кабинетов перед сменой ' + atClock + ': fogplay — ' + (rep.mtsOk ? 'отвечает' : (rep.mtsTab ? 'вкладка есть, не отвечает' : 'вкладка не открыта')) + ', foghub — ' + (rep.fhOk ? 'отвечает' : (rep.fhTab ? 'вкладка есть, не отвечает' : 'вкладка не открыта')));
-    cb(rep);
+    /* если вкладка не ответила — проверяем сам сайт: блокировка сайта и мёртвая
+       вкладка выглядят одинаково, но лечатся по-разному */
+    let probes = 2;
+    const probeDone = () => {
+      if (--probes > 0) return;
+      const mtsState = rep.mtsOk ? 'отвечает'
+        : (rep.mtsSite === false ? 'сайт недоступен с этого компьютера (блокировка сайта? ping может работать, а HTTPS — нет)'
+        : (rep.mtsTab ? 'вкладка есть, не отвечает, но сайт доступен — обнови вкладку' : 'вкладка не открыта'));
+      const fhState = rep.fhOk ? 'отвечает'
+        : (rep.fhSite === false ? 'сайт недоступен с этого компьютера'
+        : (rep.fhTab ? 'вкладка есть, не отвечает, но сайт доступен — обнови вкладку' : 'вкладка не открыта'));
+      say('проверка кабинетов перед сменой ' + atClock + ': fogplay — ' + mtsState + ', foghub — ' + fhState);
+      if (rep.mtsSite === false) {
+        notifySite('mts', '⨯ fogplay: сайт недоступен с этого компьютера («не удаётся получить доступ к сайту»). Это блокировка сайта или сети, не плагина. Открой сайт вручную; если не открывается — подожди 10–30 минут, блокировка снимается сама.');
+      }
+      if (rep.fhSite === false) {
+        notifySite('fh', '⨯ foghub: сайт недоступен с этого компьютера. Открой вручную; если не открывается — подожди 10–30 минут.');
+      }
+      cb(rep);
+    };
+    probeSite('https://fogplay.mts.ru/', (a) => { rep.mtsSite = a; probeDone(); });
+    probeSite('https://foghub.ru/', (a) => { rep.fhSite = a; probeDone(); });
   };
   const oneDone = () => { answered++; if (answered >= 2) finish(); };
   const timer = setTimeout(finish, 20000);
