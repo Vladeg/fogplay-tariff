@@ -2,7 +2,7 @@
    Панели на странице нет. Команды приходят от страницы расширения через bridge.js. */
 (function () {
   'use strict';
-  const VERSION = '4.8.0';
+  const VERSION = '4.8.1';
   if (window.__fptReady) { return; }
   window.__fptReady = VERSION;   /* сразу: иначе второй экземпляр пройдёт проверку до конца файла */
 
@@ -904,10 +904,10 @@
   const AUTH_PAUSE_MS = 10 * 60000;
 
   function authState() {
+    /* кабинет — это страницы, начинающиеся с /merchant/: список компов, карточка, тарифы.
+       Всё остальное (/become-a-merchant/, /, /login, …) — сессия не в кабинете */
+    if (!/^\/merchant\//i.test(location.pathname)) return 'none';
     if (/login|signin|\/auth|sso/i.test(location.pathname + location.search)) return 'none';
-    const hasPassword = !!$$('input[type="password"]').length;
-    const hasCabinet = !!$$('tr.merchant-table__item, table tr').length || /Компьютеры|Тарифы|merchant/i.test(norm(document.body ? document.body.innerText : ''));
-    if (hasPassword && !hasCabinet) return 'none';
     return 'ok';
   }
 
@@ -918,6 +918,13 @@
     saveRunStage(state.index, 'auth');
     log('⨯ fogplay: нет входа в cabinets (' + (reason || 'страница входа') + ') — прогон остановлен на компе ' + (state.index + 1) + ' из ' + state.total, 'err');
     post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: state.index, total: state.total, name: (state.plan[state.index] || {}).name || '' });
+  }
+
+  /* сигнал жизни во время прогона + контроль: если страница стала не кабинетом, останавливаем прогон */
+  function beat() {
+    if (!state.running) return;
+    if (authState() === 'none') { pauseForAuth('во время прогона страница перестала быть кабинетом (' + location.pathname + ')'); return; }
+    post({ t: 'alive', index: state.index + 1, total: state.total, name: state.name, done: state.done, key: runKey });
   }
 
   function finishRun() {
@@ -967,13 +974,34 @@
       /* страница перезагрузилась сама (сайт меняет её после смены тарифа):
          не работаем на чужом компьютере — идём по адресу из плана */
       if (item.id && currentCompId() && String(item.id) !== currentCompId()) {
-        log('⊘ открыт не тот компьютер ( compId=' + currentCompId() + ', нужен ' + item.id + ' ' + item.name + ')');
+        state.wrongTry = (state.wrongTry || 0) + 1;
+        if (state.wrongTry > 4) {
+          /* сайт упорно показывает не тот компьютер: не зацикливаемся, пропускаем и идём дальше */
+          log('⊘ ' + item.name + ': страница не открывается по адресу (на странице compId=' + currentCompId() + ') — пропускаю', 'err');
+          state.failed.push(item.name);
+          state.index++;
+          state.wrongTry = 0;
+          saveRunStage(state.index);
+          await flushOutbox(8000);
+          if (state.index >= state.plan.length) {
+            finishRun();
+            if (onEditPage()) { await gap('вернуться к списку'); await flushOutbox(8000); location.href = LIST_URL(); }
+            return;
+          }
+          const nx = state.plan[state.index];
+          await gap('перейти к ' + nx.name);
+          await flushOutbox(8000);
+          location.href = nx.id ? EDIT_URL(nx.id) : LIST_URL();
+          return;
+        }
+        log('⊘ открыт не тот компьютер ( compId=' + currentCompId() + ', нужен ' + item.id + ' ' + item.name + ') · попытка ' + state.wrongTry + ' из 5');
         saveRunStage(state.index);
         await gap('перейти к ' + item.name);
         await flushOutbox(8000);
         location.href = EDIT_URL(item.id);
         return;
       }
+      state.wrongTry = 0;
       log('страница компьютера ' + item.name + ' (compId=' + (currentCompId() || '—') + '), работаю с полями на ней');
       return runItemWithRetry(item, () => applyIntervals(item));
     }
@@ -1051,10 +1079,10 @@
     if (authState() === 'none') { log('⨯ fogplay: нет входа в cabinets — запуск не начат', 'err'); post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: 0, total: plan.length, name: '' }); return; }
     runKey = 'r' + Date.now();
     state.running = true; state.abort = false; state.failed = []; state.done = 0; state.skipped = 0;
-    state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false;
+    state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false; state.wrongTry = 0;
     const intervalsTotal = plan.reduce((s, p) => s + (p.intervals || []).length, 0);
     log('старт: ' + plan.length + ' компов, ' + intervalsTotal + ' изменений · по Москве ' + mskFmt(new Date(), true) + ' (' + clock.source + ')');
-    state.heartbeat = setInterval(() => post({ t: 'alive', index: state.index + 1, total: state.total, name: state.name, done: state.done, key: runKey }), 5000);
+    state.heartbeat = setInterval(beat, 5000);
     saveRunStage(0);
     proceed().catch((e) => { log('✗ запуск прерван: ' + e.message); finishRun(); });
   }
@@ -1068,9 +1096,10 @@
     state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
     state.surveyed = !!task.surveyed;
     state.skipped = task.skipped || 0;
+    state.wrongTry = 0;
     if (state.index >= state.plan.length) { log('запуск уже пройден целиком (компов в плане: ' + state.total + ') — дозавершаю'); finishRun(); return true; }
     log('продолжаю запуск, начатый ' + mskFmt(new Date(task.at || Date.now()), true) + ' (' + ageSec + ' с назад): комп ' + (state.index + 1) + ' из ' + state.total + ' · ' + ((state.plan[state.index] || {}).name || ''));
-    state.heartbeat = setInterval(() => post({ t: 'alive', index: state.index + 1, total: state.total, name: state.name, done: state.done, key: runKey }), 5000);
+    state.heartbeat = setInterval(beat, 5000);
     await proceed().catch((e) => { log('✗ продолжение прервано: ' + e.message); finishRun(); });
     return true;
   }

@@ -4,7 +4,7 @@
    нажимается кнопка «Сохранить» — ровно как это делает человек. */
 (function () {
   'use strict';
-  const VERSION = '4.8.0';
+  const VERSION = '4.8.1';
   if (window.__fptFhReady) { return; }
   window.__fptFhReady = VERSION;
 
@@ -385,12 +385,18 @@
     return proceed();
   }
 
+  function fhBeat() {
+    if (!state.running) return;
+    if (authState() === 'none') { pauseForAuth('во время прогона страница перестала быть кабинетом (' + location.pathname + ')'); return; }
+    post({ t: 'fhAlive', index: state.index + 1, total: state.total, name: (state.plan[state.index] || {}).name || '', key: state.key });
+  }
+
   function startRun(plan) {
     state.key = 'fh' + Date.now();
     state.running = true; state.abort = false;
     state.plan = plan; state.index = 0; state.total = plan.length; state.phase = 'open'; state.item = null;
     log('FH старт: ' + plan.length + ' компов · ' + plan.map((p) => p.name + '→' + p.price).join(', ') + ' · по Москве ' + mskFmt(new Date(), true) + ' (' + clock.source + ')');
-    state.heartbeat = setInterval(() => post({ t: 'fhAlive', index: state.index + 1, total: state.total, name: (state.plan[state.index] || {}).name || '', key: state.key }), 5000);
+    state.heartbeat = setInterval(fhBeat, 5000);
     stage();
     proceed().catch((e) => { log('✗ FH запуск прерван: ' + e.message); finishRun(); });
   }
@@ -404,7 +410,7 @@
     state.index = Math.min(Math.max(0, task.index || 0), state.plan.length);
     state.phase = task.phase || 'open'; state.item = task.item || null;
     log('продолжаю FH запуск (страница перезагрузилась): комп ' + Math.min(state.index + 1, state.total) + ' из ' + state.total + ' · фаза ' + state.phase);
-    state.heartbeat = setInterval(() => post({ t: 'fhAlive', index: state.index + 1, total: state.total, name: (state.plan[state.index] || {}).name || '', key: state.key }), 5000);
+    state.heartbeat = setInterval(fhBeat, 5000);
     await proceed().catch((e) => { log('✗ FH продолжение прервано: ' + e.message); finishRun(); });
   }
 

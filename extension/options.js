@@ -3,7 +3,7 @@
   'use strict';
 
   const PLANS_KEY = 'fogplay_plans';
-  const VERSION = '4.8.0';
+  const VERSION = '4.8.1';
   const ALIVE_MS = 12 * 3600000; /* периодических опросов нет: считаем мост живым с последнего ответа, проверку делает фон перед сменой */
   const SETTINGS_KEY = 'fogplay_settings';
   const TARIFFS_KEY = 'fogplay_tariffs';
@@ -956,7 +956,16 @@
       if (!plan.length) { addLog('', 'foghub: менять нечего — ни у одного компьютера нет активной строки с тарифом'); return; }
       addLog('', 'foghub: запускаю установку цен (' + plan.length + ' компов) — ' + plan.map((p) => p.name + '→' + p.price).join(', '));
       cmdFh({ cmd: 'cfg', cfg: settings });
-      cmdFh({ cmd: 'run', plan: plan }, (ok) => { if (!ok) addLog('', 'foghub: команда запуска не дошла до вкладки', 'err'); });
+      const sendFhRun = (attempt) => {
+        cmdFh({ cmd: 'run', plan: plan }, (ok) => {
+          if (ok) return;
+          if (attempt < 2) {
+            addLog('', 'foghub: вкладка не отвечает — повторяю команду через 5 с (попытка ' + (attempt + 1) + ' из 2)', 'warn');
+            setTimeout(() => sendFhRun(attempt + 1), 5000);
+          } else addLog('', 'foghub: команда запуска не дошла до вкладки (2 попытки) — откройте https://foghub.ru/pc/index', 'err');
+        });
+      };
+      sendFhRun(1);
     });
   }
 
@@ -1200,7 +1209,17 @@
 
   /* режим ожидания: страница расширения никого не опрашивает. Обновление статусов — по событиям
      и по кнопкам; перед сменой доступность кабинетов проверяет фоновый скрипт */
-  setInterval(() => { if (running) renderStatus(); }, 5000);
+  let stalledNotified = false;
+  setInterval(() => {
+    if (!running) { stalledNotified = false; return; }
+    renderStatus();
+    /* прогон идёт, но вкладка молчит больше 90 с: сообщаем один раз (иначе уведомлений не будет вовсе) */
+    if (!stalledNotified && heartbeatAt && Date.now() - heartbeatAt > 90000) {
+      stalledNotified = true;
+      addLog('', '⨯ fogplay: вкладка перестала отвечать во время прогона (нет сигнала жизни больше 90 с)', 'err');
+      chrome.runtime.sendMessage({ t: 'evt', detail: { t: 'stalled', site: 'mts', at: mskStamp() } });
+    }
+  }, 5000);
   window.addEventListener('beforeunload', commitAll);
   logRestore(() => boot());
 })();

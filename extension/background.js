@@ -330,6 +330,12 @@ chrome.storage.onChanged.addListener((ch, area) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.t === 'evt' && msg.detail && msg.detail.t === 'done') { flushPendingFh('fogplay отчитался'); }
+  if (msg && msg.t === 'evt' && msg.detail && msg.detail.t === 'stalled') {
+    const site = msg.detail.site === 'fh' ? 'foghub' : 'fogplay';
+    say('⨯ ' + site + ': вкладка перестала отвечать во время прогона');
+    notifySite(msg.detail.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': вкладка перестала отвечать во время прогона. Откройте вкладку кабинета и проверьте страницу.');
+    return;
+  }
   if (msg && msg.t === 'evt' && msg.detail && (msg.detail.t === 'authLost' || msg.detail.t === 'authRestored')) {
     const d = msg.detail;
     const site = d.site === 'fh' ? 'foghub' : 'fogplay';
