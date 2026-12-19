@@ -47,6 +47,7 @@ function loadBgState(cb) {
       if (s.lastAlive) bgState.lastAlive = s.lastAlive;
       if (s.watch) bgState.watch = s.watch;
       if (typeof s.lastCatchUp === 'number') bgState.lastCatchUp = s.lastCatchUp;
+      if (s.retry) bgState.retry = s.retry;
     }
     bgStateLoaded = true;
     if (cb) cb();
@@ -55,7 +56,7 @@ function loadBgState(cb) {
 function persistBg() {
   try {
     chrome.storage.session.set({
-      [BG_STATE_KEY]: { lastWarn: lastWarn, lastSched: lastSched, lastNtAt: { mts: lastNtAt.mts, fh: lastNtAt.fh }, pendingFh: pendingFh, lastAlive: bgState.lastAlive, watch: bgState.watch, lastCatchUp: bgState.lastCatchUp },
+      [BG_STATE_KEY]: { lastWarn: lastWarn, lastSched: lastSched, lastNtAt: { mts: lastNtAt.mts, fh: lastNtAt.fh }, pendingFh: pendingFh, lastAlive: bgState.lastAlive, watch: bgState.watch, lastCatchUp: bgState.lastCatchUp, retry: bgState.retry },
     });
   } catch (e) {}
 }
@@ -275,8 +276,37 @@ function preflight(atClock, cb) {
 function start(atClock, due) {
   chrome.storage.local.get([SETTINGS_KEY], (so) => {
   const runCfg = so[SETTINGS_KEY] || {};
-  preflight(atClock, (rep) => startMts(atClock, due, runCfg, rep.mtsTab));
+  preflight(atClock, (rep) => {
+    /* оба сайта недоступны (блокировка/IP) — не теряем смену: автоповтор */
+    if (rep.mtsSite === false && rep.fhSite === false) { scheduleRetry(atClock, due); return; }
+    bgState.retry = null;
+    persistBg();
+    startMts(atClock, due, runCfg, rep.mtsTab);
   });
+  });
+}
+
+/* автоповтор пропущенной смены, если в момент границы сайты не отвечали:
+   до 4 попыток через 15 минут; счётчик привязан к подписи границы */
+const RETRY_ALARM = 'fpt_retry';
+const RETRY_MS = 15 * 60000;
+const RETRY_MAX = 4;
+function dueSig(due) {
+  return (due && due.rows ? due.rows : []).map((r) => r.name + '>' + (r.price || r.tariffName) + '@' + r.start).sort().join('|');
+}
+function scheduleRetry(atClock, due) {
+  const sig = atClock + '|' + dueSig(due);
+  const r = bgState.retry && bgState.retry.sig === sig ? bgState.retry : { sig: sig, count: 0 };
+  r.count++;
+  bgState.retry = r;
+  persistBg();
+  if (r.count > RETRY_MAX) {
+    say('повторы после недоступности сайтов исчерпаны (' + RETRY_MAX + ') — ждём следующей границы');
+    return;
+  }
+  say('сайты недоступны — повтор пропущенной смены ' + atClock + ' через 15 мин (попытка ' + r.count + ' из ' + RETRY_MAX + ')');
+  if (r.count === 1) notifySite('mts', '⨯ fogplay/foghub: сайты недоступны с этого компьютера. Смена ' + atClock + ' повторится автоматически: до ' + RETRY_MAX + ' попыток через 15 минут.');
+  try { chrome.alarms.create(RETRY_ALARM, { when: Date.now() + RETRY_MS }); } catch (e) {}
 }
 
 function startMts(atClock, due, runCfg, tab) {
@@ -433,6 +463,15 @@ chrome.runtime.onInstalled.addListener(() => startupOnce('установка р�
 chrome.runtime.onStartup.addListener(() => startupOnce('запуск Chrome'));
 chrome.alarms.onAlarm.addListener((a) => {
   if (!a) return;
+  if (a.name === RETRY_ALARM) {
+    load((plans, settings, state) => {
+      const d = dueNow(plans, new Date());
+      if (!d.apply.length) { say('повтор: менять нечего — сбрасываю счётчик попыток'); bgState.retry = null; persistBg(); return; }
+      say('повтор пропущенной смены после недоступности сайтов');
+      start(mskParts(new Date()).clock, { rows: d.apply, state: state });
+    });
+    return;
+  }
   if (a.name === FH_AFTER) { flushPendingFh('страховочный таймер'); return; }
   if (a.name === WATCH) {
     const w = bgState.watch || {};
