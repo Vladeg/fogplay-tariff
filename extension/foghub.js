@@ -428,6 +428,14 @@
       state.index++; state.openTries = 0; stage();
       return openPhase();
     }
+    /* цена видна прямо в списке: комп с правильной ценой настраивать не нужно —
+       пропускаем БЕЗ открытия карточки (раньше обходили все компы подряд) */
+    if (row.fh !== null && row.fh === it.price) {
+      log(it.name + ': FH уже ' + it.price + ' — пропуск без открытия карточки');
+      report(it.name, true, 'уже ' + it.price);
+      state.index++; state.openTries = 0; state.openIdx = -1; stage();
+      return openPhase();
+    }
 
     state.item = { name: row.name, id: row.id, price: it.price };
     state.phase = 'apply'; stage();
