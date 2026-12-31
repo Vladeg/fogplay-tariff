@@ -1226,6 +1226,42 @@
   if (nTestBtn) nTestBtn.addEventListener('click', () => ntSend('FogPlay: пробное уведомление', 'Дальше я пишу только когда нет входа в кабинет fogplay или foghub.'));
   const nDelBtn = $('#ndel');
   if (nDelBtn) nDelBtn.addEventListener('click', ntDelete);
+
+  /* перенос настроек между установками (распакованная версия → CRX):
+     экспорт всех ключей хранилища в файл и импорт из файла */
+  const MIG_KEYS = ['fogplay_plans', 'fogplay_settings', 'fogplay_nt_key', 'fogplay_nt_data', 'fogplay_nt_iv'];
+  const mExp = $('#mexp');
+  if (mExp) mExp.addEventListener('click', () => {
+    chrome.storage.local.get(MIG_KEYS, (o) => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(o, null, 1)], { type: 'application/json' }));
+      a.download = 'fogplay-settings.json';
+      a.click();
+      addLog('', 'Экспорт: файл fogplay-settings.json сохранён', 'ok');
+    });
+  });
+  const mImp = $('#mimp');
+  const mFile = $('#mfile');
+  if (mImp && mFile) {
+    mImp.addEventListener('click', () => mFile.click());
+    mFile.addEventListener('change', () => {
+      const f = mFile.files && mFile.files[0];
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = () => {
+        let o; try { o = JSON.parse(r.result); } catch (e) { addLog('', 'Импорт: файл не разобран', 'err'); return; }
+        const clean = {};
+        for (const k of MIG_KEYS) if (o[k] !== undefined) clean[k] = o[k];
+        if (!Object.keys(clean).length) { addLog('', 'Импорт: в файле нет данных плагина', 'err'); return; }
+        chrome.storage.local.set(clean, () => {
+          if (chrome.runtime.lastError) { addLog('', 'Импорт: ' + chrome.runtime.lastError.message, 'err'); return; }
+          boot(); ntLoad(() => {});
+          addLog('', 'Импорт: настройки загружены — перезагрузи вкладки кабинетов', 'ok');
+        });
+      };
+      r.readAsText(f);
+    });
+  }
   $('#gapmin').addEventListener('change', (e) => { settings.minGapMs = clamp(parseInt(e.target.value, 10), 0, 60000); saveSettings(); sendSettings(); });
   $('#gapmax').addEventListener('change', (e) => { settings.maxGapMs = clamp(parseInt(e.target.value, 10), 0, 120000); saveSettings(); sendSettings(); });
   $('#attempts').addEventListener('change', (e) => { settings.attempts = clamp(parseInt(e.target.value, 10), 1, 5); saveSettings(); sendSettings(); renderPills(); });
