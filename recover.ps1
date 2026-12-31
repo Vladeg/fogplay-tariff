@@ -1,4 +1,4 @@
-# Возврат данных плагина (план, настройки, ntfy) из старого хранилища в новое.
+﻿# Возврат данных плагина (план, настройки, ntfy) из старого хранилища в новое.
 # Закрой Chrome, запусти этот файл один раз, открой Chrome.
 $ErrorActionPreference = 'Stop'
 $p = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Local Extension Settings'
