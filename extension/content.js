@@ -946,6 +946,12 @@
        Всё остальное (/become-a-merchant/, /, /login, …) — сессия не в кабинете */
     if (!/^\/merchant\//i.test(location.pathname)) return 'none';
     if (/login|signin|\/auth|sso/i.test(location.pathname + location.search)) return 'none';
+    /* SPA может держать URL кабинета и показывать форму входа поверх: есть поле
+       пароля и нет ни одной карточки компьютера — входа нет. Без этой проверки
+       разлогин на /merchant/... не детектировался вовсе */
+    try {
+      if (document.querySelector('input[type="password"]') && findComputerCards().length === 0) return 'none';
+    } catch (e) {}
     return 'ok';
   }
 
@@ -953,6 +959,7 @@
     if (state.heartbeat) { clearInterval(state.heartbeat); state.heartbeat = null; }
     state.running = false;
     state.pausedAt = Date.now();
+    try { sessionStorage.setItem('fpt_auth_posted', 'none'); } catch (e) {}
     saveRunStage(state.index, 'auth');
     log('⨯ fogplay: нет входа в cabinets (' + (reason || 'страница входа') + ') — прогон остановлен на компе ' + (state.index + 1) + ' из ' + state.total, 'err');
     post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: state.index, total: state.total, name: (state.plan[state.index] || {}).name || '' });
@@ -1123,7 +1130,19 @@
   }
 
   function startRun(plan) {
-    if (authState() === 'none') { log('⨯ fogplay: нет входа в cabinets — запуск не начат', 'err'); post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: 0, total: plan.length, name: '' }); return; }
+    if (authState() === 'none') {
+      log('⨯ fogplay: нет входа в cabinets — запуск не начат', 'err');
+      /* задачу сохраняем с фазой «auth»: после входа прогон догоняется
+         автоматически (resumeTask). Раньше задача не сохранялась — обещанный
+         догон был пустым словом, смена терялась до следующей границы */
+      state.plan = plan; state.total = plan.length; state.index = 0;
+      state.failed = []; state.done = 0; state.skipped = 0;
+      state.wrongTry = 0; state.surveyTries = 0; state.startedAt = Date.now(); state.pausedAt = 0;
+      try { sessionStorage.setItem('fpt_auth_posted', 'none'); } catch (e) {}
+      saveRunStage(0, 'auth');
+      post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: 0, total: plan.length, name: '' });
+      return;
+    }
     runKey = 'r' + Date.now();
     state.running = true; state.abort = false; state.failed = []; state.done = 0; state.skipped = 0;
     state.plan = plan; state.index = 0; state.total = plan.length; state.name = ''; state.surveyed = false; state.reloadExpected = false;
@@ -1426,6 +1445,7 @@
         const age = Date.now() - (task.pausedAt || task.at || 0);
         if (age > AUTH_PAUSE_MS) { clearTask(); log('fogplay: прогон, прерванный из-за отсутствия входа ' + Math.round(age / 60000) + ' мин назад, не догоняем (окно ' + Math.round(AUTH_PAUSE_MS / 60000) + ' мин)', 'warn'); return false; }
         log('fogplay: вход восстановлен — догоняю прерванный прогон с компa ' + ((task.index || 0) + 1) + ' из ' + (task.total || task.plan.length));
+        try { sessionStorage.setItem('fpt_auth_posted', 'ok'); } catch (e) {}
         post({ t: 'authRestored', site: 'mts', at: mskFmt(new Date(), true) });
         task.phase = 'run';
       }
@@ -1585,11 +1605,23 @@
     if (authState() === 'none') {
       const t = loadTask();
       post({ t: 'log', text: 'открыта страница входа — сессия fogplay не активна' + (t ? ('; незавершённый прогон сохранён (комп ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?') + ')') : ''), at: mskFmt(new Date(), true) });
-      /* тревогу (и пуш) шлём только если был прогон, который прервался:
-         просто открыть страницу входа — ещё не потеря смены */
-      if (t) post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: t.index || 0, total: t.total || 0, name: ((t.plan || [])[t.index || 0] || {}).name || '' });
+      /* Тревога — один раз на смену состояния входа (sessionStorage переживает
+         перезагрузки вкладки). Раньше пуш был только при прерванном прогоне,
+         и разлогин в простое не замечался вовсе */
+      let posted = '';
+      try { posted = sessionStorage.getItem('fpt_auth_posted') || ''; } catch (e) {}
+      if (posted !== 'none') {
+        try { sessionStorage.setItem('fpt_auth_posted', 'none'); } catch (e) {}
+        post({ t: 'authLost', site: 'mts', at: mskFmt(new Date(), true), index: t ? (t.index || 0) : 0, total: t ? (t.total || 0) : 0, name: (t && t.plan && ((t.plan[t.index || 0] || {}).name)) || '', idle: !t });
+      }
       return;
     }
+    try {
+      const posted = sessionStorage.getItem('fpt_auth_posted') || '';
+      sessionStorage.setItem('fpt_auth_posted', 'ok');
+      /* вход вернулся в простое (без задачи): сообщаем, чтобы снять тревогу */
+      if (posted === 'none' && !loadTask()) post({ t: 'authRestored', site: 'mts', at: mskFmt(new Date(), true), idle: true });
+    } catch (e) {}
 
     if (loadTask()) { runCmd(() => resumeTask(), 'продолжение задачи'); return; }
 

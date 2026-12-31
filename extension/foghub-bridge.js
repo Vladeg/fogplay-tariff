@@ -32,6 +32,16 @@
     try { const raw = document.documentElement.getAttribute(name); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
   }
 
+  /* живое состояние входа — для ответа на ping в проверке перед сменой */
+  function liveAuth() {
+    try {
+      if (/login|signin|\/auth|sso/i.test(location.pathname + location.search)) return 'none';
+      if (document.querySelector('input[type="password"]') &&
+          !document.querySelector('a[href*="/pc/index"], a[href*="/pc/view"], a[href*="/pc/update"]')) return 'none';
+      return 'ok';
+    } catch (e) { return 'unknown'; }
+  }
+
   function handleEvt(d) {
     if (!d) return;
     if (note(seenSeq, d.__seq, 600)) return;
@@ -59,7 +69,7 @@
     }
     try {
       document.documentElement.setAttribute(CMD_ATTR, JSON.stringify(payload));
-      sendResponse({ ok: true, href: location.href });
+      sendResponse({ ok: true, href: location.href, auth: payload.cmd === 'ping' ? liveAuth() : '' });
     } catch (e) {
       try { sendResponse({ ok: false, error: String(e && e.message || e) }); } catch (x) {}
     }

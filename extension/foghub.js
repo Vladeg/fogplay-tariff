@@ -294,6 +294,7 @@
     if (state.heartbeat) { clearInterval(state.heartbeat); state.heartbeat = null; }
     state.running = false;
     state.phase = 'auth';
+    try { sessionStorage.setItem('fptfh_auth_posted', 'none'); } catch (e) {}
     saveTask({ action: 'run', key: state.key, plan: state.plan, index: state.index, total: state.total, phase: 'auth', item: state.item, cfg: cfg, pausedAt: Date.now() });
     log('⨯ foghub: нет входа в cabinets (' + (reason || 'страница входа') + ') — прогон остановлен на компе ' + (state.index + 1) + ' из ' + state.total, 'err');
     post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: state.index, total: state.total, name: (state.plan[state.index] || {}).name || '' });
@@ -568,10 +569,21 @@
     if (auth === 'none') {
       const t = loadTask();
       log('открыта страница входа — сессия foghub не активна' + (t ? ('; незавершённый прогон сохранён (комп ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?') + ')') : ''), 'err');
-      /* тревогу (и пуш) шлём только если был прогон, который прервался */
-      if (t) post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: t.index || 0, total: t.total || 0, name: (t.plan && t.plan[t.index] && t.plan[t.index].name) || '' });
+      /* Тревога — один раз на смену состояния входа (sessionStorage переживает
+         перезагрузки вкладки). Раньше пуш был только при прерванном прогоне */
+      let posted = '';
+      try { posted = sessionStorage.getItem('fptfh_auth_posted') || ''; } catch (e) {}
+      if (posted !== 'none') {
+        try { sessionStorage.setItem('fptfh_auth_posted', 'none'); } catch (e) {}
+        post({ t: 'authLost', site: 'fh', at: mskFmt(new Date(), true), index: t ? (t.index || 0) : 0, total: t ? (t.total || 0) : 0, name: (t && t.plan && (t.plan[t.index] || {}).name) || '', idle: !t });
+      }
       return;
     }
+    try {
+      const posted = sessionStorage.getItem('fptfh_auth_posted') || '';
+      sessionStorage.setItem('fptfh_auth_posted', 'ok');
+      if (posted === 'none' && !loadTask()) post({ t: 'authRestored', site: 'fh', at: mskFmt(new Date(), true), idle: true });
+    } catch (e) {}
     let navType = '?';
     try { const nav = performance.getEntriesByType('navigation'); if (nav && nav[0] && nav[0].type) navType = nav[0].type; } catch (e) {}
     log('исполнитель foghub ' + VERSION + ' загрузился: ' + location.pathname + ' · загрузка: ' + navType + ' · пауза ' + Math.round((cfg.minGapMs || 0) / 1000) + '–' + Math.round((cfg.maxGapMs || 0) / 1000) + ' с');
@@ -586,6 +598,7 @@
           log('foghub: прогон, прерванный из-за отсутствия входа ' + Math.round(age / 60000) + ' мин назад, не догоняем (окно ' + Math.round(AUTH_PAUSE_MS / 60000) + ' мин)', 'warn');
         } else {
           log('foghub: вход восстановлен — догоняю прерванный прогон с компa ' + ((t.index || 0) + 1) + ' из ' + (t.total || '?'));
+          try { sessionStorage.setItem('fptfh_auth_posted', 'ok'); } catch (e) {}
           post({ t: 'authRestored', site: 'fh', at: mskFmt(new Date(), true) });
           t.phase = 'open';
           resumeRun(t);

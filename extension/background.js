@@ -96,9 +96,11 @@ function loadNt(cb) {
     });
   });
 }
-function notifySite(site, text, noTag) {
+function notifySite(site, text, noTag, force) {
   const now = Date.now();
-  if (now - (lastNtAt[site] || 0) < NT_MIN_INTERVAL_MS) return;
+  /* force — сообщения о входе: не ждут антитред, иначе ложное уведомление,
+     отправленное рядом, молча глотает настоящее */
+  if (!force && now - (lastNtAt[site] || 0) < NT_MIN_INTERVAL_MS) { say('уведомление отложено антитредом (10 мин): ' + text); return; }
   lastNtAt[site] = now;
   persistBg();
   loadNt((nt) => {
@@ -244,14 +246,17 @@ function announceNext() {
 function probeSite(url, cb) {
   const t = setTimeout(() => cb(false), 12000);
   say('запрос к сайту: ' + url + ' (проверка доступности перед сменой)');
+  /* Любой HTTP-ответ (включая 403/401/500) означает, что сайт жив: «недоступен» —
+     только ошибка сети (DNS, таймаут, сброс соединения). Иначе обычный 403
+     давал ложный пуш «сайт недоступен» при живом сайте */
   fetch(url, { method: 'HEAD', cache: 'no-store' })
-    .then((r) => { clearTimeout(t); cb(!!r && r.ok); })
+    .then((r) => { clearTimeout(t); cb(!!r); })
     .catch(() => { clearTimeout(t); cb(false); });
 }
 
 /* проверка доступности обоих кабинетов — один раз, непосредственно перед сменой */
 function preflight(atClock, cb) {
-  const rep = { mtsTab: null, fhTab: null, mtsOk: false, fhOk: false, mtsSite: null, fhSite: null };
+  const rep = { mtsTab: null, fhTab: null, mtsOk: false, fhOk: false, mtsSite: null, fhSite: null, mtsAuth: '', fhAuth: '' };
   let answered = 0;
   let finished = false;
   const finish = () => {
@@ -263,10 +268,10 @@ function preflight(atClock, cb) {
     let probes = 2;
     const probeDone = () => {
       if (--probes > 0) return;
-      const mtsState = rep.mtsOk ? 'отвечает'
+      const mtsState = rep.mtsOk ? (rep.mtsAuth === 'none' ? 'вкладка есть, но входа нет — войди заново' : 'отвечает')
         : (rep.mtsSite === false ? 'сайт недоступен с этого компьютера (блокировка сайта? ping может работать, а HTTPS — нет)'
         : (rep.mtsTab ? 'вкладка есть, не отвечает, но сайт доступен — обнови вкладку' : 'вкладка не открыта'));
-      const fhState = rep.fhOk ? 'отвечает'
+      const fhState = rep.fhOk ? (rep.fhAuth === 'none' ? 'вкладка есть, но входа нет — войди заново' : 'отвечает')
         : (rep.fhSite === false ? 'сайт недоступен с этого компьютера'
         : (rep.fhTab ? 'вкладка есть, не отвечает, но сайт доступен — обнови вкладку' : 'вкладка не открыта'));
       say('проверка кабинетов перед сменой ' + atClock + ': fogplay — ' + mtsState + ', foghub — ' + fhState);
@@ -288,6 +293,7 @@ function preflight(atClock, cb) {
     if (rep.mtsTab && rep.mtsTab.id !== undefined) {
       chrome.tabs.sendMessage(rep.mtsTab.id, { t: 'cmd', cmd: 'ping', __seq: 'pre' + Date.now() }, (r) => {
         rep.mtsOk = !chrome.runtime.lastError && !!r && !!r.ok;
+        rep.mtsAuth = r && r.auth ? String(r.auth) : '';
         oneDone();
       });
     } else oneDone();
@@ -297,6 +303,7 @@ function preflight(atClock, cb) {
     if (rep.fhTab && rep.fhTab.id !== undefined) {
       chrome.tabs.sendMessage(rep.fhTab.id, { t: 'cmd', cmd: 'ping', __seq: 'prefh' + Date.now() }, (r) => {
         rep.fhOk = !chrome.runtime.lastError && !!r && !!r.ok;
+        rep.fhAuth = r && r.auth ? String(r.auth) : '';
         oneDone();
       });
     } else oneDone();
@@ -556,13 +563,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
   if (d.t === 'authLost' || d.t === 'authRestored') {
-    const site = d.site === 'fh' ? 'foghub' : 'fogplay';
+    const key = d.site === 'fh' ? 'fh' : 'mts';
+    const site = key === 'fh' ? 'foghub' : 'fogplay';
     if (d.t === 'authLost') {
-      say('НЕТ ВХОДА в ' + site + ': переключение не выполнено' + (d.total ? (' (остановлено на компе ' + (d.index + 1) + ' из ' + d.total + ')') : ''));
-      notifySite(d.site === 'fh' ? 'fh' : 'mts', '⨯ ' + site + ': нет входа в кабинет — смена тарифов не выполнена. Войдите заново, догон будет автоматически в течение 10 минут.');
+      say('НЕТ ВХОДА в ' + site + ': переключение не выполнено' + (d.total ? (' (остановлено на компе ' + (d.index + 1) + ' из ' + d.total + ')') : ' (в простое)'));
+      /* прогон на паузе: молчание вкладки — не тревога, иначе поверх настоящей
+         причины прилетает ложный пуш «вкладка перестала отвечать» */
+      watchStop(key);
+      const text = d.total
+        ? '⨯ ' + site + ': нет входа в кабинет — смена тарифов не выполнена (комп ' + (d.index + 1) + ' из ' + d.total + '). Войдите заново — догон автоматический в течение 10 минут.'
+        : '⨯ ' + site + ': вход в кабинет потерян (в простое). Войдите заново — иначе следующая смена тарифов не выполнится.';
+      notifySite(key, text, false, true);
     } else {
-      say(site + ': вход восстановлен — продолжаю прерванный прогон');
-      notifySite(d.site === 'fh' ? 'fh' : 'mts', '✓ ' + site + ': вход восстановлен, догон прерванной смены продолжается.', true);
+      say(site + ': вход восстановлен' + (d.idle ? ' (в простое)' : ' — продолжаю прерванный прогон'));
+      if (!d.idle) watchStart(key);
+      notifySite(key, d.idle ? '✓ ' + site + ': вход восстановлен.' : '✓ ' + site + ': вход восстановлен, догон прерванной смены продолжается.', true, true);
     }
     return;
   }
