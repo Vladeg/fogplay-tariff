@@ -21,6 +21,8 @@ const FH_AFTER = 'fpt_fh_after';   /* страховка: если fogplay не 
 const FH_AFTER_MS = 6 * 60000;
 const WATCH = 'fpt_watch';         /* раз в минуту: живы ли вкладки во время прогона */
 const STALL_MS = 90000;            /* вкладка молчит дольше — считаем, что перестала отвечать */
+const UPDATE_ALARM = 'fpt_update'; /* раз в 10 мин: версия на диске новее загруженной? */
+const UPDATE_PERIOD_MIN = 10;
 const MSK = 'Europe/Moscow';
 const SITE = ['https://fogplay.mts.ru/*', 'https://www.fogplay.mts.ru/*'];
 const FH_SITE = ['https://foghub.ru/*', 'https://www.foghub.ru/*'];
@@ -61,6 +63,10 @@ function persistBg() {
   } catch (e) {}
 }
 loadBgState();
+/* распакованное расширение Chrome не обновляет сам: файлы плагина лежат локально
+   (синхронизируются с GitHub), поэтому сверяем версию на диске с загруженной и
+   перезагружаем расширение, когда на диске новее */
+try { chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: UPDATE_PERIOD_MIN }); } catch (e) {}
 
 /* ── уведомления ntfy (имя топика хранится зашифрованным; заголовок сообщения — NT_TITLE) ── */
 const NT_KEY = 'fogplay_nt_key';
@@ -242,6 +248,35 @@ function announceNext() {
     if (n) say('до следующей смены тарифов: ' + n.row.name + ' → ' + (n.row.price || n.row.tariffName) + ' в ' + n.at + ' (через ' + n.inMin + ' мин)');
     else say('до следующей смены: в плане нет строк с тарифом');
   });
+}
+
+function verCmp(a, b) {
+  const pa = String(a || '').split('.').map(Number), pb = String(b || '').split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+/* автообновление: версия в manifest.json на диске новее загруженной — перезапуск
+   расширения. Загрузка состояние и задачи прогона переживут (storage), а вкладки
+   кабинетов сами подхватят новую версию (детект «сиротства» уже есть в исполнителях) */
+function checkSelfUpdate() {
+  fetch(chrome.runtime.getURL('manifest.json'))
+    .then((r) => r.json())
+    .then((m) => {
+      const disk = String((m && m.version) || '');
+      const loaded = chrome.runtime.getManifest().version;
+      if (!disk || disk === loaded) return;
+      if (verCmp(disk, loaded) < 0) { say('на диске версия ' + disk + ' старше загруженной ' + loaded + ' — пропускаю'); return; }
+      const w = bgState.watch || {};
+      const running = Object.keys(w).some((k) => w[k] && w[k].active);
+      if (running) { say('найдена новая версия ' + disk + ' (загружена ' + loaded + ') — прогон идёт, обновлю на следующей проверке'); return; }
+      say('новая версия на диске: ' + loaded + ' → ' + disk + ' — перезагружаю расширение');
+      chrome.runtime.reload();
+    })
+    .catch(() => {});
 }
 function probeSite(url, cb) {
   const t = setTimeout(() => cb(false), 12000);
@@ -493,6 +528,7 @@ function startupOnce(tag) {
     persistBg();
     catchUp(tag);
     schedule(tag);
+    checkSelfUpdate();
   };
   if (bgStateLoaded) go(); else loadBgState(go);
 }
@@ -500,6 +536,7 @@ chrome.runtime.onInstalled.addListener(() => startupOnce('установка р�
 chrome.runtime.onStartup.addListener(() => startupOnce('запуск Chrome'));
 chrome.alarms.onAlarm.addListener((a) => {
   if (!a) return;
+  if (a.name === UPDATE_ALARM) { checkSelfUpdate(); return; }
   if (a.name === RETRY_ALARM) {
     load((plans, settings, state) => {
       const d = dueNow(plans, new Date());
