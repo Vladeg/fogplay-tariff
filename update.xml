@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
+  <app id='lhjpebgemijlmbdhpbcjfkfolahogkjn'>
+    <appupdate version='4.9.13'>
+      <file url='https://raw.githubusercontent.com/Vladeg/fogplay-tariff/main/fogplay-tariff.crx' filesize='77977'/>
+    </appupdate>
+  </app>
+</gupdate>
