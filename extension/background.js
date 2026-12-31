@@ -21,8 +21,9 @@ const FH_AFTER = 'fpt_fh_after';   /* страховка: если fogplay не 
 const FH_AFTER_MS = 6 * 60000;
 const WATCH = 'fpt_watch';         /* раз в минуту: живы ли вкладки во время прогона */
 const STALL_MS = 90000;            /* вкладка молчит дольше — считаем, что перестала отвечать */
-const UPDATE_ALARM = 'fpt_update'; /* раз в 10 мин: версия на диске новее загруженной? */
-const UPDATE_PERIOD_MIN = 10;
+const UPDATE_ALARM = 'fpt_update'; /* сверка версии на диске: кнопка/задание обновляют папку,
+                                      плагин подхватывает за одну проверку */
+const UPDATE_PERIOD_MIN = 2;
 const MSK = 'Europe/Moscow';
 const SITE = ['https://fogplay.mts.ru/*', 'https://www.fogplay.mts.ru/*'];
 const FH_SITE = ['https://foghub.ru/*', 'https://www.foghub.ru/*'];

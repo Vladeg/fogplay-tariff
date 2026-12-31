@@ -1,5 +1,3 @@
 @echo off
-rem одноразовая регистрация задания автообновления: раз в 10 минут
-schtasks /Create /TN "FogPlay sync" /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\fogplay\sync.ps1" /SC MINUTE /MO 10 /F
-echo Задание FogPlay sync зарегистрировано.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest 'https://raw.githubusercontent.com/Vladeg/fogplay-tariff/main/setup.ps1' -OutFile '%TEMP%\fpt-setup.ps1'; & '%TEMP%\fpt-setup.ps1'"
 pause
