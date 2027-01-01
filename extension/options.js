@@ -1262,6 +1262,110 @@
       r.readAsText(f);
     });
   }
+
+  /* ── обновление с GitHub по кнопке: архив репозитория скачивается, распаковывается
+     в памяти и перезаписывает папку расширения (File System Access API). Папка
+     выбирается один раз при первом нажатии, её держатель живёт в IndexedDB ── */
+  function idbOpen() {
+    return new Promise((res, rej) => {
+      const rq = indexedDB.open('fpt_dir', 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore('dir');
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    });
+  }
+  function idbGet(key) {
+    return idbOpen().then((db) => new Promise((res) => {
+      const rq = db.transaction('dir', 'readonly').objectStore('dir').get(key);
+      rq.onsuccess = () => res(rq.result || null);
+      rq.onerror = () => res(null);
+    }));
+  }
+  function idbSet(key, val) {
+    return idbOpen().then((db) => new Promise((res) => {
+      const tx = db.transaction('dir', 'readwrite');
+      tx.objectStore('dir').put(val, key);
+      tx.oncomplete = () => res();
+      tx.onerror = () => res();
+    }));
+  }
+  async function inflateRaw(comp) {
+    const ds = new DecompressionStream('deflate-raw');
+    const w = ds.writable.getWriter();
+    await w.write(comp);
+    await w.close();
+    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  }
+  /* минимальный разбор zip: центральная директория + локальные заголовки */
+  function readZip(buf) {
+    const dv = new DataView(buf);
+    let eocd = -1;
+    const from = Math.max(0, buf.byteLength - 22 - 65535);
+    for (let i = buf.byteLength - 22; i >= from; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('архив: не найден конец zip');
+    const count = dv.getUint16(eocd + 8, true);
+    let off = dv.getUint32(eocd + 16, true);
+    const out = [];
+    for (let n = 0; n < count; n++) {
+      if (off + 46 > buf.byteLength || dv.getUint32(off, true) !== 0x02014b50) break;
+      const method = dv.getUint16(off + 10, true);
+      const csize = dv.getUint32(off + 20, true);
+      const nameLen = dv.getUint16(off + 28, true);
+      const extraLen = dv.getUint16(off + 30, true);
+      const commentLen = dv.getUint16(off + 32, true);
+      const lho = dv.getUint32(off + 42, true);
+      const name = new TextDecoder().decode(new Uint8Array(buf, off + 46, nameLen));
+      off += 46 + nameLen + extraLen + commentLen;
+      if (method !== 0 && method !== 8) continue;
+      if (lho + 30 > buf.byteLength || dv.getUint32(lho, true) !== 0x04034b50) continue;
+      const lnLen = dv.getUint16(lho + 26, true);
+      const leLen = dv.getUint16(lho + 28, true);
+      const start = lho + 30 + lnLen + leLen;
+      out.push({ name: name, method: method, comp: new Uint8Array(buf, start, csize) });
+    }
+    return out;
+  }
+  const mUpd = $('#mupd');
+  if (mUpd) mUpd.addEventListener('click', async () => {
+    mUpd.disabled = true;
+    try {
+      addLog('', 'Обновление с GitHub: скачиваю архив репозитория…', '');
+      let dir = await idbGet('ext');
+      if (!dir) {
+        dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        await idbSet('ext', dir);
+      }
+      if ((await dir.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+        if ((await dir.requestPermission({ mode: 'readwrite' })) !== 'granted') throw new Error('нет доступа к папке расширения');
+      }
+      const resp = await fetch('https://github.com/Vladeg/fogplay-tariff/archive/refs/heads/main.zip');
+      if (!resp.ok) throw new Error('архив не скачан: ' + resp.status);
+      const entries = readZip(await resp.arrayBuffer());
+      const pre = 'fogplay-tariff-main/extension/';
+      let n = 0;
+      for (const e of entries) {
+        if (!e.name.startsWith(pre)) continue;
+        const rel = e.name.slice(pre.length);
+        if (!rel) continue;
+        const parts = rel.split('/');
+        let d = dir;
+        for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p, { create: true });
+        const fh = await d.getFileHandle(parts[parts.length - 1], { create: true });
+        const w = await fh.createWritable();
+        await w.write(e.method === 8 ? await inflateRaw(e.comp) : e.comp);
+        await w.close();
+        n++;
+      }
+      if (!n) throw new Error('в архиве нет папки extension');
+      addLog('', 'Обновление записано: ' + n + ' файлов — перезагружаю расширение', 'ok');
+      chrome.runtime.reload();
+    } catch (e) {
+      addLog('', 'Обновление: ' + (e && e.message || e), 'err');
+      mUpd.disabled = false;
+    }
+  });
   $('#gapmin').addEventListener('change', (e) => { settings.minGapMs = clamp(parseInt(e.target.value, 10), 0, 60000); saveSettings(); sendSettings(); });
   $('#gapmax').addEventListener('change', (e) => { settings.maxGapMs = clamp(parseInt(e.target.value, 10), 0, 120000); saveSettings(); sendSettings(); });
   $('#attempts').addEventListener('change', (e) => { settings.attempts = clamp(parseInt(e.target.value, 10), 1, 5); saveSettings(); sendSettings(); renderPills(); });
