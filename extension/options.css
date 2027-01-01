@@ -38,6 +38,9 @@ h1 { margin: 0 14px 0 0; font-size: 20px; letter-spacing: .4px; text-transform: 
 
 .status { font-size: 14px; color: var(--warn); }
 .status.on { color: var(--ok); }
+.status.st-ok { color: var(--ok); font-weight: 600; }
+.status.st-err { color: #c62828; font-weight: 600; }
+.status.st-wait { color: #1565c0; }
 
 .pills { display: flex; gap: 6px; }
 .pill { font-size: 13px; color: var(--dim); background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }

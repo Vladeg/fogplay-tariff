@@ -23,6 +23,7 @@
   let clockText = '—';
   let clockSource = '';
   let connected = false;
+  let authLostAt = 0, authSite = '', bgAlive = true, nextLine = '';
   let lastSeenAt = 0;
   let lastEventAt = 0;
   let eventCount = 0;
@@ -183,6 +184,12 @@
         renderList();
         addLog('', 'тарифы не получены: ' + (d.error || 'нет данных') + (d.pageText ? (' · текст страницы: ' + d.pageText) : (d.samples && d.samples.length ? (' · на странице видно: ' + d.samples.join(' | ')) : '')), 'err');
       }
+    } else if (d.t === 'authLost') {
+      authLostAt = Date.now(); authSite = d.site === 'fh' ? 'fh' : 'mts';
+      renderStatus();
+    } else if (d.t === 'authRestored') {
+      authLostAt = 0; authSite = '';
+      renderStatus();
     } else if (d.t === 'alive') {
       heartbeatAt = Date.now();
       connected = true; lastSeenAt = Date.now();
@@ -263,16 +270,32 @@
 
   function renderStatus(extra) {
     const s = $('#status');
-    const alive = connected && (Date.now() - lastSeenAt < ALIVE_MS);
-    let txt = alive ? 'кабинет подключён (' + computers.length + ' компов на странице)' : 'кабинет не подключён — откройте вкладку «Компьютеры»';
-    if (!alive && computers.length) {
-      const mins = Math.max(0, Math.round((Date.now() - lastSeenAt) / 60000));
-      txt += ' · показан сохранённый список: ' + computers.length + ' компов, получено ' + (mins < 1 ? 'меньше минуты назад' : mins + ' мин назад') + ' · обновить кнопкой «Обновить список»';
+    const now = Date.now();
+    const alive = connected && (now - lastSeenAt < ALIVE_MS);
+    let txt, cls;
+    if (!bgAlive) {
+      txt = 'ПЛАГИН НЕ РАБОТАЕТ: фоновый скрипт не отвечает — перезагрузи страницу расширения';
+      cls = 'st-err';
+    } else if (running && heartbeatAt && now - heartbeatAt > 9000) {
+      txt = 'ПРОГОН ОСТАНОВИЛСЯ: вкладка кабинета перестала отвечать во время выполнения';
+      cls = 'st-err';
+    } else if (authLostAt > 0) {
+      txt = (authSite === 'fh' ? 'НЕТ ВХОДА В FOGHUB' : 'НЕТ ВХОДА В FOGPLAY') + ' — смена не выполнена, войди заново в кабинет';
+      cls = 'st-err';
+    } else if (running) {
+      txt = 'ВЫПОЛНЯЕТСЯ: комп ' + (runIndex || 0) + ' из ' + (runTotal || 0) +
+        (runName ? ' · ' + runName : '') + (runDone ? ' · изменено ' + runDone : '') + ' · вкладка активна';
+      cls = 'st-ok';
+    } else if (alive) {
+      txt = 'ОЖИДАНИЕ ПО РАСПИСАНИЮ: плагин активен, работа не требуется' + (nextLine ? ' · ' + nextLine : '');
+      cls = 'st-wait';
+    } else {
+      txt = 'КАБИНЕТ НЕ ПОДКЛЮЧЁН: вкладка «Компьютеры» закрыта или не отвечает — плагин не выполняет работу';
+      cls = 'st-err';
     }
     if (extra) txt += ' · ' + extra;
-    if (running && heartbeatAt && Date.now() - heartbeatAt > 9000) txt += ' · связь с вкладкой потеряна во время выполнения';
     s.textContent = txt;
-    s.className = 'status' + (alive ? ' on' : '');
+    s.className = 'status ' + cls;
     $('#clock').innerHTML = 'Москва: <b>' + esc(clockText) + '</b> · ' + esc(clockSource || '—');
     renderState();
   }
@@ -1374,12 +1397,27 @@
     const line = $('#schedline');
     if (!line) return;
     chrome.runtime.sendMessage({ t: 'sched' }, (r) => {
-      if (chrome.runtime.lastError || !r) { line.textContent = 'расписание: фон не ответил'; return; }
+      if (chrome.runtime.lastError || !r) {
+        bgAlive = false; nextLine = '';
+        line.textContent = 'расписание: фон не ответил';
+        renderStatus();
+        return;
+      }
+      bgAlive = true;
+      nextLine = r.next ? ('следующая смена ' + r.next.name + ' → в ' + r.next.at + ' (через ' + r.next.inMin + ' мин)') : '';
       line.textContent = r.next
         ? ('ближайшее переключение: ' + r.next.name + ' в ' + r.next.at + ' (через ' + r.next.inMin + ' мин)')
         : 'переключать нечего: ни у одной строки нет тарифа';
+      renderStatus();
     });
   }
+  /* проверка живости фонового скрипта: мёртвый плагин виден в статусе */
+  setInterval(() => {
+    chrome.runtime.sendMessage({ t: 'sched' }, (r) => {
+      const ok = !chrome.runtime.lastError && !!r;
+      if (ok !== bgAlive) { bgAlive = ok; renderStatus(); }
+    });
+  }, 10000);
 
   $('#search').addEventListener('input', () => renderList());
   $('#onlyplans').addEventListener('change', () => renderList());
