@@ -1598,6 +1598,13 @@
     }
     if (!IS_TOP) return;   /* во вложенных фреймах ничего не читаем: данные тарифов берутся из верхнего фрейма */
 
+    /* KeepAlive: на главной после перехода keepAlive возвращаемся к компьютерам */
+    if (!loadTask() && /^\/merchant\/?$/i.test(location.pathname)) {
+      let ka = '';
+      try { ka = sessionStorage.getItem('fpt_ka') || ''; } catch (e) {}
+      if (ka) { try { sessionStorage.removeItem('fpt_ka'); } catch (e) {} location.href = LIST_URL(); return; }
+    }
+
     /* часы сверяем при загрузке, но не чаще раза в час (кэш в sessionStorage):
        минутный keepalive-релоад сайта при этом обходится без единого запроса плагина */
     syncClock();
@@ -1648,6 +1655,20 @@
   setInterval(() => {
     try { chrome.runtime.sendMessage({ t: 'fptProbe' }); } catch (e) { ctxReload(); }
   }, 10000);
+
+  /* KeepAlive сессии кабинета: раз в 5 минут в простое переключаемся
+     компьютеры → главная и обратно — кабинет не разлогинивается */
+  function keepAlive() {
+    if (state.running) return;
+    const p = location.pathname.replace(/\/+$/, '');
+    if (p === '/merchant/computers') {
+      try { sessionStorage.setItem('fpt_ka', '1'); } catch (e) {}
+      location.href = siteOrigin() + '/merchant/';
+    } else if (p === '/merchant') {
+      location.href = LIST_URL();
+    }
+  }
+  setInterval(keepAlive, 300000);
 
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
   setTimeout(boot, 1200);

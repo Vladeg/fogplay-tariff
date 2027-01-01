@@ -1417,7 +1417,7 @@
       const ok = !chrome.runtime.lastError && !!r;
       if (ok !== bgAlive) { bgAlive = ok; renderStatus(); }
     });
-  }, 10000);
+  }, 300000);
 
   $('#search').addEventListener('input', () => renderList());
   $('#onlyplans').addEventListener('change', () => renderList());

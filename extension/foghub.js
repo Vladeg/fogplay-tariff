@@ -629,6 +629,16 @@
     try { chrome.runtime.sendMessage({ t: 'fptProbe' }); } catch (e) { ctxReload(); }
   }, 10000);
 
+  /* KeepAlive сессии foghub: раз в 5 минут в простое переключаемся
+     список → главная сайта и обратно — кабинет не разлогинивается */
+  function keepAlive() {
+    if (state.running) return;
+    const p = location.pathname.replace(/\/+$/, '') || '/';
+    if (p === '/pc/index') location.href = location.origin + '/';
+    else if (p !== '/pc/update' && p !== '/pc/view') location.href = location.origin + '/pc/index';
+  }
+  setInterval(keepAlive, 300000);
+
   window.addEventListener('unhandledrejection', (e) => { try { log('✗ необработанное обещание foghub: ' + (e.reason && e.reason.message || e.reason)); } catch (x) {} });
   setTimeout(boot, 1200);
 })();
