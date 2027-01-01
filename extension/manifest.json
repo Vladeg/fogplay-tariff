@@ -1,9 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FogPlay — смена тарифов и времени",
-  "version": "4.9.18",
+  "version": "4.9.19",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2wUTvN0r/B80zz7UC3hRqGtUjl9L8qEuU0kyMz+zPnMNTH2OKyd/tQJSpZbWxw5zMpvs5FQmhjvjLem4t/+9DpEXlM+JelE8pHxmxQw9rvfH+E5d/ynHR5tg+MZss/fvyfTjqs5NRjnlkbW76nOy/TmcAPyw/KyuemEjTD6bPLSlQHQl843uRYdMu2uhn/KNmckm5sJjcrK4Dcn5gSSsS1p40GsZ7tU+B73fUEW46GinJVa0+r738Aer94cCqi/ly6CeUvI6Djb+/TQkk6Cl8We9U8mXYF7Z7QpN4FfcYkYMNuep7mb9T1I4D7Aze+I/OE/B11h/vHM0DIIG9csdQwIDAQAB",
-  "update_url": "https://raw.githubusercontent.com/Vladeg/fogplay-tariff/main/update.xml",
   "description": "Страница расширения со списком компьютеров: клик по компьютеру — тариф и время. Выполнение во вкладке кабинета fogplay и foghub.",
   "permissions": [
     "storage",
